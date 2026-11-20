@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { vitePluginWin7Compat } from "./scripts/vite-plugin-win7-compat";
 
 const backendProxyUrl = process.env.BACKEND_PROXY_URL || "http://127.0.0.1:3000";
 
@@ -33,7 +34,7 @@ function createWorkbenchChunk(id: string): string | undefined {
 }
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), vitePluginWin7Compat()],
   server: {
     host: "0.0.0.0",
     port: 5173,
@@ -57,6 +58,8 @@ export default defineConfig({
     },
   },
   build: {
+    target: ["chrome108"],
+    cssTarget: ["chrome108"],
     outDir: "dist",
     sourcemap: false,
     chunkSizeWarningLimit: 5000,

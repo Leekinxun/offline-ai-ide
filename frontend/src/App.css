@@ -1,3 +1,5 @@
+@import "./win7-color-mix.css";
+
 :root {
   color-scheme: light;
   --bg-primary: #ffffff;
@@ -69,6 +71,29 @@
   --accent-crown: #315fd4;
   --accent-forge: #e3a93a;
   --focus-ring: 0 0 0 3px rgba(49, 95, 212, 0.18);
+  /* RGB channels for alpha composition */
+  --accent-rgb: 40, 103, 214;
+  --accent-hover-rgb: 31, 87, 188;
+  --danger-rgb: 255, 59, 48;
+  --success-rgb: 52, 199, 89;
+  --warning-rgb: 255, 149, 0;
+  --border-rgb: 222, 223, 221;
+  --border-light-rgb: 233, 233, 231;
+  --text-primary-rgb: 23, 24, 26;
+  --text-secondary-rgb: 105, 107, 112;
+  --text-tertiary-rgb: 152, 155, 161;
+  --bg-primary-rgb: 255, 255, 255;
+  --bg-secondary-rgb: 247, 247, 246;
+  --bg-hover-rgb: 241, 242, 240;
+  --surface-workbench-rgb: 238, 241, 244;
+  --surface-panel-rgb: 247, 249, 251;
+  --surface-panel-strong-rgb: 255, 255, 255;
+  --surface-quiet-rgb: 233, 236, 239;
+  --ink-rgb: 14, 18, 23;
+  --ink-muted-rgb: 106, 111, 118;
+  --line-subtle-rgb: 226, 229, 232;
+  --line-strong-rgb: 199, 203, 208;
+  --accent-crown-rgb: 23, 121, 225;
 }
 
 [data-theme="dark"] {
@@ -110,9 +135,9 @@
   --editor-navigation-overview: rgba(220, 220, 170, 0.38);
   --editor-ai-overview: rgba(137, 209, 133, 0.38);
   --editor-symbol-overview: rgba(112, 162, 255, 0.36);
-  --shadow-sm: 0 2px 8px -1px color-mix(in srgb, var(--accent) 32%, transparent), 0 1px 3px rgba(0, 0, 0, 0.4);
-  --shadow-md: 0 8px 24px -4px color-mix(in srgb, var(--accent) 38%, transparent), 0 16px 48px -8px color-mix(in srgb, var(--accent) 22%, rgba(0, 0, 0, 0.7));
-  --shadow-lg: 0 14px 40px -6px color-mix(in srgb, var(--accent) 45%, transparent), 0 32px 90px -12px color-mix(in srgb, var(--accent) 30%, rgba(0, 0, 0, 0.85));
+  --shadow-sm: 0 2px 8px -1px rgba(var(--accent-rgb, 112, 162, 255), 0.32), 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 8px 24px -4px rgba(var(--accent-rgb, 112, 162, 255), 0.38), 0 16px 48px -8px rgba(0, 0, 0, 0.7);
+  --shadow-lg: 0 14px 40px -6px rgba(var(--accent-rgb, 112, 162, 255), 0.45), 0 32px 90px -12px rgba(0, 0, 0, 0.85);
   --surface-workbench: #0d0f12;
   --surface-panel: #14171b;
   --surface-panel-strong: #1b1e23;
@@ -124,6 +149,29 @@
   --accent-crown: #7aa2ff;
   --accent-forge: #e6b85b;
   --focus-ring: 0 0 0 3px rgba(122, 162, 255, 0.2);
+  /* RGB channels for alpha composition */
+  --accent-rgb: 112, 162, 255;
+  --accent-hover-rgb: 138, 179, 255;
+  --danger-rgb: 244, 135, 113;
+  --success-rgb: 137, 209, 133;
+  --warning-rgb: 220, 220, 170;
+  --border-rgb: 52, 56, 61;
+  --border-light-rgb: 39, 43, 47;
+  --text-primary-rgb: 236, 238, 237;
+  --text-secondary-rgb: 164, 168, 173;
+  --text-tertiary-rgb: 115, 121, 128;
+  --bg-primary-rgb: 17, 19, 21;
+  --bg-secondary-rgb: 21, 23, 25;
+  --bg-hover-rgb: 32, 35, 39;
+  --surface-workbench-rgb: 7, 9, 12;
+  --surface-panel-rgb: 14, 17, 20;
+  --surface-panel-strong-rgb: 20, 24, 28;
+  --surface-quiet-rgb: 28, 32, 36;
+  --ink-rgb: 233, 235, 238;
+  --ink-muted-rgb: 149, 153, 157;
+  --line-subtle-rgb: 38, 41, 45;
+  --line-strong-rgb: 62, 67, 72;
+  --accent-crown-rgb: 49, 95, 212;
 }
 
 /* 全局缩放与操作系统字系微调 */
@@ -1525,26 +1573,26 @@ select:focus-visible,
 :root {
   --activity-rail-width: 56px;
   --sidebar-workbench-width: 286px;
-  --surface-workbench: oklch(95.6% 0.005 245);
-  --surface-panel: oklch(98.2% 0.003 245);
-  --surface-panel-strong: oklch(100% 0 0);
-  --surface-quiet: oklch(94.2% 0.005 245);
-  --ink: oklch(18% 0.012 250);
-  --ink-muted: oklch(54% 0.012 250);
-  --line-subtle: oklch(92% 0.005 250);
-  --line-strong: oklch(84% 0.008 250);
-  --accent-crown: oklch(58% 0.18 255);
+  --surface-workbench: #eef1f4;
+  --surface-panel: #f7f9fb;
+  --surface-panel-strong: #ffffff;
+  --surface-quiet: #e9ecef;
+  --ink: #0e1217;
+  --ink-muted: #6a6f76;
+  --line-subtle: #e2e5e8;
+  --line-strong: #c7cbd0;
+  --accent-crown: #1779e1;
 }
 
 [data-theme="dark"] {
-  --surface-workbench: oklch(13.8% 0.008 250);
-  --surface-panel: oklch(17.5% 0.009 250);
-  --surface-panel-strong: oklch(20.5% 0.01 250);
-  --surface-quiet: oklch(24% 0.01 250);
-  --ink: oklch(94% 0.004 250);
-  --ink-muted: oklch(68% 0.008 250);
-  --line-subtle: oklch(28% 0.008 250);
-  --line-strong: oklch(38% 0.01 250);
+  --surface-workbench: #07090c;
+  --surface-panel: #0e1114;
+  --surface-panel-strong: #14181c;
+  --surface-quiet: #1c2024;
+  --ink: #e9ebee;
+  --ink-muted: #95999d;
+  --line-subtle: #26292d;
+  --line-strong: #3e4348;
 }
 
 .main-layout.workbench-view-chat {
@@ -1868,7 +1916,7 @@ select:focus-visible,
   padding: 8px;
   border-color: var(--line-strong);
   border-radius: 13px;
-  box-shadow: 0 7px 24px color-mix(in oklch, var(--ink) 7%, transparent);
+  box-shadow: 0 7px 24px rgba(var(--ink-rgb, 14, 18, 23), 0.07);
 }
 
 .workbench-view-chat .chat-input {

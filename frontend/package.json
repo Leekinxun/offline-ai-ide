@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && tsc -p tsconfig.node.json && vite build",
+    "build": "tsc -b && tsc -p tsconfig.node.json && vite build && node scripts/post-build-win7-compat.mjs dist && node scripts/check-win7-compat.mjs dist chrome108",
     "preview": "vite preview"
   },
   "dependencies": {
