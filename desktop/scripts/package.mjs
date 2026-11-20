@@ -92,7 +92,7 @@ const config = {
   files: ["main.cjs", "backend.cjs", "preload.cjs", "preferences.cjs", "bridge-policy.cjs", "package.json"],
   extraResources: [
     { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
-    { from: path.join(stageDir, "backend", "node_modules"), to: "backend/node_modules", filter: ["**/*"] },
+    { from: path.join(stageDir, "backend", "node_modules"), to: "backend/node_modules", filter: ["**/*", "!**/.bin/**"] },
     { from: path.join(stageDir, "frontend"), to: "frontend" },
     { from: path.join(stageDir, "plugins"), to: "plugins" },
   ],
