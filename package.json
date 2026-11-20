@@ -1,0 +1,13 @@
+{
+  "name": "crownforge",
+  "version": "1.1.1",
+  "private": true,
+  "description": "CrownForge AI coding workbench",
+  "scripts": {
+    "dev:electron": "node desktop/scripts/dev-electron.cjs",
+    "build:frontend": "npm run build --prefix frontend",
+    "build:backend": "npm run build --prefix backend",
+    "start:desktop": "npm start --prefix desktop",
+    "test:desktop": "npm test --prefix desktop"
+  }
+}

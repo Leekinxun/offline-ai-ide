@@ -1,0 +1,35 @@
+appId: com.crownforge.desktop
+productName: CrownForge
+executableName: CrownForge
+directories:
+  output: dist
+files:
+  - main.cjs
+  - backend.cjs
+  - bridge-policy.cjs
+  - preferences.cjs
+  - preload.cjs
+  - package.json
+extraResources:
+  - from: ../backend/dist
+    to: backend/dist
+  - from: ../backend/bootstrap.cjs
+    to: backend/bootstrap.cjs
+  - from: ../backend/package.json
+    to: backend/package.json
+  - from: ../backend/node_modules
+    to: backend/node_modules
+  - from: ../frontend/dist
+    to: frontend
+  - from: ../plugins
+    to: plugins
+mac:
+  category: public.app-category.developer-tools
+  icon: assets/icon.icns
+  identity: null
+win:
+  executableName: CrownForge
+  icon: assets/icon.ico
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

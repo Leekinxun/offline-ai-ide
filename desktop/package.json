@@ -1,13 +1,14 @@
 {
   "name": "crownforge-desktop",
   "productName": "CrownForge",
-  "description": "CrownForge remote desktop client for the shared server workbench",
+  "description": "CrownForge AI coding workbench desktop application",
   "version": "1.1.1",
   "private": true,
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test *.test.cjs ../scripts/remote-desktop-package.test.mjs",
+    "dev": "node scripts/dev-electron.cjs",
+    "test": "node --test *.test.cjs",
     "icons": "node scripts/generate-icons.mjs",
     "package:mac-arm64": "node scripts/package.mjs mac-arm64",
     "package:mac-x64": "node scripts/package.mjs mac-x64",
