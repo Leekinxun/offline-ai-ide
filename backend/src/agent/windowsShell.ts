@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { getWindowsAgentSettings } from "../run/windowsAgentSettings.js";
-import { windowsNativePowerShellExecutable } from "./windowsNativeSandbox.js";
+import { isLegacyWindowsRelease, windowsNativePowerShellExecutable } from "./windowsNativeSandbox.js";
 
 export function usesNativeWindowsAgent(): boolean {
   return process.platform === "win32" && getWindowsAgentSettings().environment === "native";
@@ -48,16 +48,28 @@ export function windowsInspectionInvocation(executable: string, args: readonly s
     const namesOnly = args.some((argument) => argument.toLowerCase() === "-name") ? " -Name" : "";
     source = (paths.length ? paths : ["."]).map((item) => `Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath ${literal(item)} -Force${namesOnly}`).join("\n");
   } else if (["cat", "get-content", "head", "tail"].includes(name)) {
-    let count = 10; let contentOption = "-Raw"; const paths: string[] = [];
+    let count = 10; let contentOption = "-Raw"; let explicitTail = false; const paths: string[] = [];
     for (let i = 0; i < args.length; i++) {
       if (["-n", "-TotalCount", "-Tail"].some((flag) => flag.toLowerCase() === args[i].toLowerCase())) {
-        const flag = args[i].toLowerCase(); count = Number(args[++i]); contentOption = flag === "-tail" ? `-Tail ${count}` : `-TotalCount ${count}`; continue;
+        const flag = args[i].toLowerCase(); count = Number(args[++i]); explicitTail = flag === "-tail"; contentOption = explicitTail ? `-Tail ${count}` : `-TotalCount ${count}`; continue;
       }
       if (!args[i].startsWith("-")) paths.push(args[i]);
     }
     if (!paths.length) throw new Error("File inspection requires a literal workspace file");
-    const option = name === "head" ? `-TotalCount ${count}` : name === "tail" ? `-Tail ${count}` : contentOption;
-    source = paths.map((item) => `Microsoft.PowerShell.Management\\Get-Content -LiteralPath ${literal(item)} ${option}`).join("\n");
+    const legacyPs = isLegacyWindowsRelease();
+    if (legacyPs) {
+      // Windows 7 ships with PowerShell 2.0, which lacks Get-Content -Raw and -Tail.
+      const useTail = name === "tail" || explicitTail;
+      const useHead = name === "head" || (!useTail && contentOption.startsWith("-TotalCount"));
+      source = paths.map((item) => {
+        if (useTail) return `Microsoft.PowerShell.Management\\Get-Content -LiteralPath ${literal(item)} | Microsoft.PowerShell.Utility\\Select-Object -Last ${count}`;
+        if (useHead) return `Microsoft.PowerShell.Management\\Get-Content -LiteralPath ${literal(item)} -TotalCount ${count}`;
+        return `Microsoft.PowerShell.Management\\Get-Content -LiteralPath ${literal(item)} | Microsoft.PowerShell.Utility\\Out-String`;
+      }).join("\n");
+    } else {
+      const option = name === "head" ? `-TotalCount ${count}` : name === "tail" ? `-Tail ${count}` : contentOption;
+      source = paths.map((item) => `Microsoft.PowerShell.Management\\Get-Content -LiteralPath ${literal(item)} ${option}`).join("\n");
+    }
   } else {
     if (["sed", "find", "grep", "wc"].includes(name)) throw new Error("Use native PowerShell inspection commands in the Windows environment, or select WSL for POSIX tools");
     const trusted = systemExecutable(executable, workspace);

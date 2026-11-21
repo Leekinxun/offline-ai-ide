@@ -169,8 +169,46 @@ test("child allocation failure fails closed before a bash-capable child can run"
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => { throw new Error("model must not run"); };
   t.after(async () => { globalThis.fetch = originalFetch; await fs.rm(workspaceDir, { recursive: true, force: true }); });
-  const output = await runSubagent("inspect", "Explore", workspaceDir, "http://provider.test/v1", "test-model");
+  const output = await runSubagent("inspect", "Code", workspaceDir, "http://provider.test/v1", "test-model");
   assert.match(output, /isolated worktree allocation failed; refusing to run/);
+});
+
+test("read-only explore subagent inspects non-git workspaces directly without worktree allocation", async (t) => {
+  const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "crewforge-subagent-nogit-explore-"));
+  await fs.writeFile(path.join(workspaceDir, "hello.txt"), "non-git-live-content\n", "utf8");
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  clearModelCapabilityCache();
+  globalThis.fetch = async (input, init) => {
+    if (String(input).endsWith("/models")) return Response.json({ data: [{ id: "test-model", max_output_tokens: 1024 }] });
+    calls += 1;
+    if (calls === 1) {
+      return Response.json({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: "read-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "hello.txt" }) } }],
+          },
+          finish_reason: "tool_calls",
+        }],
+        usage: {},
+      });
+    }
+    const body = JSON.parse(String(init?.body || "{}")) as { messages: Array<{ role: string; content?: string }> };
+    assert.match(body.messages.find((m) => m.role === "tool")?.content || "", /non-git-live-content/);
+    return Response.json({
+      choices: [{ message: { role: "assistant", content: "found hello.txt" }, finish_reason: "stop" }],
+      usage: {},
+    });
+  };
+  t.after(async () => {
+    globalThis.fetch = originalFetch;
+    clearModelCapabilityCache();
+    await fs.rm(workspaceDir, { recursive: true, force: true });
+  });
+  const output = await runSubagent("inspect hello.txt", "Explore", workspaceDir, "http://provider.test/v1", "test-model");
+  assert.equal(output, "found hello.txt");
 });
 
 test("denied child write leaves the parent unchanged", async (t) => {

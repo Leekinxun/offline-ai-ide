@@ -9,7 +9,7 @@ import { evaluateInspectionCommand } from "./modeCapabilities.js";
 import { TraceStore } from "../chat/traceStore.js";
 import { networkGrantForTool } from "./networkAccess.js";
 import { agentShellInvocation, usesNativeWindowsAgent } from "./windowsShell.js";
-import { probeWindowsNativeSandbox } from "./windowsNativeSandbox.js";
+import { ensureWindowsNativeSandboxReady, isLegacyWindowsCompatShellEnabled } from "./windowsNativeSandbox.js";
 
 export interface AgentProcessResult {
   session: ProcessSessionSummary;
@@ -99,8 +99,8 @@ export async function executeProcessTool(name: string, args: Record<string, unkn
     if (!policy.allowed) throw new Error(`Command blocked by workspace policy: ${policy.reason}`);
     if (context.executionPlan && !context.executionPlan.verificationCommands.includes(command) && !evaluateInspectionCommand(command).allowed) throw new Error("Process command is outside the approved execution plan");
     if (pendingAgentProcesses(context, true).some((item) => item.session.status === "running")) throw new Error("Wait for the current workspace Agent process to finish before starting another");
-    if (usesNativeWindowsAgent()) {
-      const capability = await probeWindowsNativeSandbox();
+    if (usesNativeWindowsAgent() && !isLegacyWindowsCompatShellEnabled()) {
+      const capability = await ensureWindowsNativeSandboxReady();
       if (!capability.available) throw new Error(capability.reason || "Set up the Windows sandbox in desktop settings");
     }
     const toolCallId = context.externalToolAudit

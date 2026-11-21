@@ -3,9 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { redactSecrets } from "./secretRedaction.js";
+import { BoundedOutputBuffer } from "./outputTruncation.js";
 import { INTERNAL_NODE_RUNTIME, macosNodeRuntimeFrameworks, nodeRuntimeEnvironment } from "../utils/nodeRuntime.js";
 import { prepareWslWorkspaceProcess } from "./wslExecution.js";
-import { prepareWindowsNativeProcess, probeWindowsNativeSandbox } from "./windowsNativeSandbox.js";
+import {
+  ensureWindowsNativeSandboxReady,
+  isLegacyWindowsCompatShellEnabled,
+  prepareLegacyWindowsCompatProcess,
+  prepareWindowsNativeProcess,
+} from "./windowsNativeSandbox.js";
 import { getWindowsAgentSettings } from "../run/windowsAgentSettings.js";
 
 export interface ProcessResourceLimits {
@@ -182,6 +188,42 @@ export function compileFilesystemPolicy(workspaceDir: string, grant: WorkspaceFi
   return { workspaceDir: workspaceDirResolved, readPaths, writePaths, protectedPaths };
 }
 
+const EXECUTION_PROBE_CACHE_TTL_MS = 30_000;
+const defaultSpawnSync = childProcess.spawnSync;
+const executionProbeCache = new Map<string, { capability: NetworkIsolationCapability; expiresAt: number }>();
+
+export function clearSandboxProbeCache(): void {
+  executionProbeCache.clear();
+}
+
+/**
+ * Execution-path cache for positive isolation helper probes (30s TTL).
+ * Avoids blocking the event loop with spawnSync on every bash/tool command,
+ * while bypassing cache whenever spawnSync is mocked in tests or a probe fails.
+ */
+function cachedExecutionProbeIsolation(
+  kind: "network" | "filesystem",
+  platform: NodeJS.Platform,
+  selectedProcMode?: LinuxProcMode
+): NetworkIsolationCapability {
+  if (childProcess.spawnSync !== defaultSpawnSync) {
+    return probeIsolation(kind, platform, selectedProcMode);
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  const effectiveProcMode = platform === "linux" ? (selectedProcMode ?? process.env.CROWNFORGE_SANDBOX_PROC_MODE ?? "private") : "";
+  const key = `${kind}:${platform}:${effectiveProcMode}:${uid}`;
+  const now = Date.now();
+  const cached = executionProbeCache.get(key);
+  if (cached && now < cached.expiresAt) {
+    return cached.capability;
+  }
+  const capability = probeIsolation(kind, platform, selectedProcMode);
+  if (capability.available) {
+    executionProbeCache.set(key, { capability, expiresAt: now + EXECUTION_PROBE_CACHE_TTL_MS });
+  }
+  return capability;
+}
+
 /** Probes the actual hard egress helper, including kernel/user-namespace support. */
 export function probeNetworkIsolation(platform: NodeJS.Platform = process.platform): NetworkIsolationCapability {
   return probeIsolation("network", platform);
@@ -287,7 +329,7 @@ function networkWrappedCommand(
   procMode?: LinuxProcMode
 ): { executable: string; args: string[] } | string {
   if (mode !== "deny") return { executable, args: [...args] };
-  const capability = probeIsolation("network", process.platform, procMode);
+  const capability = cachedExecutionProbeIsolation("network", process.platform, procMode);
   if (!capability.available || !capability.executable || !capability.helper) {
     return `Network isolation unavailable: ${capability.reason ?? "no supported hard network helper"}`;
   }
@@ -453,7 +495,7 @@ function sandboxWrappedCommand(
   try { canonicalCwd = fs.realpathSync.native(path.resolve(cwd)); }
   catch (error) { return `Process cwd is unavailable: ${error instanceof Error ? error.message : String(error)}`; }
   if (canonicalCwd !== policy.workspaceDir && !canonicalCwd.startsWith(`${policy.workspaceDir}${path.sep}`)) return "Process cwd escapes filesystem policy workspace";
-  const capability = probeIsolation("filesystem", process.platform, procMode);
+  const capability = cachedExecutionProbeIsolation("filesystem", process.platform, procMode);
   if (!capability.available || !capability.executable || !capability.helper) {
     return `Filesystem isolation unavailable: ${capability.reason ?? "no supported hard filesystem helper"}`;
   }
@@ -501,11 +543,14 @@ export function prepareWorkspaceProcess(options: WorkspaceProcessOptions): Prepa
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0) {
     throw new Error("Invalid process limits");
   }
-  // Agent grants require real Linux isolation inside WSL, rather than a Windows
-  // shell launch that drops the mandatory filesystem/network/resource policy.
+  // Agent grants require real isolation (WSL or native Codex sandbox on Win10+).
+  // On legacy Windows 7/8 where neither exists, allow the explicit approval-gated
+  // compatibility executor only when explicitly enabled.
   if (process.platform === "win32" && options.filesystem && !internalNode) {
     compileFilesystemPolicy(options.filesystem.workspaceDir || options.cwd, options.filesystem);
-    return getWindowsAgentSettings().environment === "wsl" ? prepareWslWorkspaceProcess(options) : prepareWindowsNativeProcess(options);
+    if (getWindowsAgentSettings().environment === "wsl") return prepareWslWorkspaceProcess(options);
+    if (isLegacyWindowsCompatShellEnabled()) return prepareLegacyWindowsCompatProcess(options);
+    return prepareWindowsNativeProcess(options);
   }
   if (internalNode) env = nodeRuntimeEnvironment(env);
   const frameworks = internalNode ? macosNodeRuntimeFrameworks() : undefined;
@@ -531,8 +576,14 @@ export function prepareWorkspaceProcess(options: WorkspaceProcessOptions): Prepa
 }
 
 export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Promise<string> {
-  if (process.platform === "win32" && options.filesystem && !options.internalNodeRuntime && getWindowsAgentSettings().environment === "native") {
-    const capability = await probeWindowsNativeSandbox();
+  if (
+    process.platform === "win32" &&
+    options.filesystem &&
+    !options.internalNodeRuntime &&
+    getWindowsAgentSettings().environment === "native" &&
+    !isLegacyWindowsCompatShellEnabled()
+  ) {
+    const capability = await ensureWindowsNativeSandboxReady();
     if (!capability.available) return `Error: ${capability.reason || "Set up the Windows sandbox in desktop settings before running Agent commands"}`;
   }
   let prepared: PreparedWorkspaceProcess;
@@ -562,17 +613,12 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
       return;
     }
 
-    let output = "";
-    let outputBytes = 0;
+    const outputBuffer = new BoundedOutputBuffer(maxOutputBytes);
     let settled = false;
     let timeout: NodeJS.Timeout | undefined;
     let forceKill: NodeJS.Timeout | undefined;
     const append = (chunk: Buffer) => {
-      const remaining = maxOutputBytes - outputBytes;
-      if (remaining <= 0) return;
-      const kept = chunk.subarray(0, remaining);
-      output += kept.toString("utf8");
-      outputBytes += kept.length;
+      outputBuffer.append(chunk);
     };
     const finish = (result: string, preserveForceKill = false, deferCleanup = false) => {
       if (settled) return;
@@ -581,7 +627,7 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
       if (forceKill && !preserveForceKill) clearTimeout(forceKill);
       options.signal?.removeEventListener("abort", abort);
       if (!deferCleanup) cleanupSandboxTemp();
-      resolve(result.slice(0, maxOutputBytes));
+      resolve(result.length <= maxOutputBytes ? result : result.slice(-maxOutputBytes));
     };
     const terminate = () => {
       try { if (prepared.cancel) prepared.cancel(); else cleanupSandboxTemp(); }
@@ -597,12 +643,12 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
     child.stdout.on("data", append);
     child.stderr.on("data", append);
     options.signal?.addEventListener("abort", abort, { once: true });
-    timeout = setTimeout(() => { terminate(); const trimmed = output.trim(); finish(`Error: Timeout (${timeoutMs}ms)${trimmed ? `\n${trimmed}` : ""}`, true, Boolean(prepared.cancel)); }, timeoutMs);
+    timeout = setTimeout(() => { terminate(); const trimmed = outputBuffer.toString().trim(); finish(`Error: Timeout (${timeoutMs}ms)${trimmed ? `\n${trimmed}` : ""}`, true, Boolean(prepared.cancel)); }, timeoutMs);
     timeout.unref?.();
     child.on("error", (error) => finish(`Error: ${error.message}`));
     child.on("close", (code) => {
       cleanupSandboxTemp();
-      const trimmed = output.trim();
+      const trimmed = outputBuffer.toString().trim();
       if (code === 0) finish(trimmed || "(no output)");
       else finish(`Error: Process exited with code ${code ?? "unknown"}${trimmed ? `\n${trimmed}` : ""}`);
     });

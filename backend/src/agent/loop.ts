@@ -66,6 +66,49 @@ import { pendingAgentProcesses, stopAgentProcesses, type AgentProcessResult } fr
 import { planReadOnlyShell } from "./readOnlyShell.js";
 import { contextRequestBudget, fitsContextRequestBudget } from "./contextBudget.js";
 import { estimateModelRequest } from "./modelBudget.js";
+import { truncateHeadTail } from "./outputTruncation.js";
+
+const MAX_PARALLEL_READ_TOOLS = 6;
+const PARALLEL_SAFE_READ_TOOLS = new Set([
+  "read_file",
+  "find_files",
+  "search_files",
+  "list_directory",
+  "memory_read",
+  "skill_load",
+  "read_run_evidence",
+  "task_get",
+  "task_list",
+]);
+
+function isParallelSafeReadTool(name: string, args: Record<string, unknown>): boolean {
+  if (PARALLEL_SAFE_READ_TOOLS.has(name)) return true;
+  if (name === "task") {
+    const agentType = args.agent_type === undefined ? "explore" : String(args.agent_type).trim().toLowerCase();
+    return agentType === "explore";
+  }
+  return false;
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runnerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: runnerCount }, async () => {
+      while (true) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index], index);
+      }
+    })
+  );
+  return results;
+}
 
 const MAX_MODEL_ATTACHMENT_COUNT = 4;
 const MAX_MODEL_ATTACHMENT_BYTES = 12 * 1024 * 1024;
@@ -308,6 +351,13 @@ export async function runAgentLoop(
   const editorTurns: Array<{ path: string; renderedContent: string; userMessage: string }> = [];
   const explicitContextSources = new Map<string, ContextSourceHint>();
   const changedContextPaths = new Set<string>(resumedValidation.changedFiles);
+  const readContextPaths = new Set<string>();
+  let lastRetrievalCache: {
+    key: string;
+    candidates: ContextRetrievalCandidate[];
+    retrievalError?: string;
+    indexGeneration?: string;
+  } | undefined;
   let validationEvidenceError: string | undefined;
   let externalEffectsUntracked = Boolean(resumedValidation.externalEffectsUntracked);
   const processStartVersions = new Map<string, Record<string, string>>();
@@ -432,7 +482,12 @@ export async function runAgentLoop(
     return { messages: controlled, excludedEditorSources };
   };
 
-  const prepareModelContext = async (systemPrompt: string, toolsForRequest: typeof tools, requestLimit: number) => {
+  const prepareModelContext = async (
+    systemPrompt: string,
+    toolsForRequest: typeof tools,
+    requestLimit: number,
+    dynamicRuntimeState?: { text: string; source: ContextSourceHint }
+  ) => {
     const preferences = activePreferences();
     const controlled = applyConversationControls(messages, preferences.excludes);
     const bounded = boundAttachmentContext(controlled.messages, resolveModelInputCapabilities(modelName), currentAttachmentIds);
@@ -440,43 +495,113 @@ export async function runAgentLoop(
     const currentPathExcluded = Boolean(activeEditorPath && (
       !currentPathPolicy?.allowed || excludedByPreferences(activeEditorPath, preferences.excludes)
     ));
-    const baseRequest = { systemPrompt, messages: bounded.messages, tools: toolsForRequest, maxOutputTokens: agentProfile.budget.maxOutputTokens };
+    const injectedSources = new WeakMap<OpenAIMessage, ContextSourceHint>();
+    const candidateRuntimeStateMessage: OpenAIMessage | undefined = dynamicRuntimeState?.text
+      ? { role: "user", content: dynamicRuntimeState.text }
+      : undefined;
+    const runtimeStateMessage: OpenAIMessage | undefined = candidateRuntimeStateMessage &&
+      fitsContextRequestBudget(
+        { systemPrompt, messages: [...bounded.messages, candidateRuntimeStateMessage], tools: toolsForRequest, maxOutputTokens: agentProfile.budget.maxOutputTokens },
+        requestLimit
+      )
+      ? candidateRuntimeStateMessage
+      : undefined;
+    const baseMessages = runtimeStateMessage ? [...bounded.messages, runtimeStateMessage] : bounded.messages;
+    const baseRequest = { systemPrompt, messages: baseMessages, tools: toolsForRequest, maxOutputTokens: agentProfile.budget.maxOutputTokens };
     const maxTokens = Math.max(0, Math.min(8_000, requestLimit - estimateModelRequest(baseRequest).tokens - 512));
     const adapter = getContextIndexAdapter();
     let candidates: ContextRetrievalCandidate[] = [];
     let retrievalError: string | undefined;
-    try {
-      if (maxTokens > 0) candidates = await adapter.retrieve(session.workspaceDir, {
-        query: [activeQuery, activeEditorPath ? `Current file: ${activeEditorPath}` : ""].filter(Boolean).join("\n").slice(0, 4_000),
-        ...(activeEditorPath && !currentPathExcluded ? { currentPath: normalizedContextPath(activeEditorPath) } : {}),
-        changedPaths: [...changedContextPaths],
-        maxResults: 20,
-        maxTokens,
-        preferences,
-        viewer: { username: session.username, isAdmin: session.isAdmin },
-        scope: {
-          kind: session.isolated ? "managed_worktree" : "workspace",
-          scopeId: session.isolated ? "isolated-session" : "workspace",
-        },
-        signal: runSignal,
-      });
-    } catch (error) {
-      retrievalError = error instanceof Error ? error.message : "Repository retrieval failed";
+    let indexGeneration: string | undefined;
+
+    const changedSignature = [...changedContextPaths].sort().join("|");
+    const retrievalKey = JSON.stringify({
+      activeQuery,
+      activeEditorPath: activeEditorPath || "",
+      currentPathExcluded,
+      preferencesVersion: preferences.version,
+      changedSignature,
+      hasBudget: maxTokens > 0,
+    });
+    if (lastRetrievalCache && lastRetrievalCache.key === retrievalKey) {
+      candidates = lastRetrievalCache.candidates;
+      retrievalError = lastRetrievalCache.retrievalError;
+      indexGeneration = lastRetrievalCache.indexGeneration;
+    } else {
+      try {
+        if (maxTokens > 0) candidates = await adapter.retrieve(session.workspaceDir, {
+          query: [activeQuery, activeEditorPath ? `Current file: ${activeEditorPath}` : ""].filter(Boolean).join("\n").slice(0, 4_000),
+          ...(activeEditorPath && !currentPathExcluded ? { currentPath: normalizedContextPath(activeEditorPath) } : {}),
+          changedPaths: [...changedContextPaths],
+          maxResults: 20,
+          maxTokens,
+          preferences,
+          viewer: { username: session.username, isAdmin: session.isAdmin },
+          scope: {
+            kind: session.isolated ? "managed_worktree" : "workspace",
+            scopeId: session.isolated ? "isolated-session" : "workspace",
+          },
+          signal: runSignal,
+        });
+      } catch (error) {
+        retrievalError = error instanceof Error ? error.message : "Repository retrieval failed";
+      }
+      try { indexGeneration = (await adapter.status(session.workspaceDir)).generation; } catch { /* manifest records unknown generation */ }
+      lastRetrievalCache = { key: retrievalKey, candidates, retrievalError, indexGeneration };
     }
 
     const includedMessages: OpenAIMessage[] = [];
     const includedSources: ContextSourceHint[] = [];
     const excludedSources: ContextSourceHint[] = [...controlled.excludedEditorSources, ...bounded.excludedSources];
     const representedPins = new Set<string>();
+    const assembleMessages = (repoMessages: OpenAIMessage[]): OpenAIMessage[] => {
+      // Anchor repository context right after the last user message so it stays
+      // stable across tool iterations (preserving prompt prefix KV caching and
+      // avoiding inserting role:"user" after role:"tool" messages).
+      let insertAt = bounded.messages.length;
+      for (let idx = bounded.messages.length - 1; idx >= 0; idx -= 1) {
+        if (bounded.messages[idx].role === "user") {
+          insertAt = idx + 1;
+          break;
+        }
+      }
+      const merged = [
+        ...bounded.messages.slice(0, insertAt),
+        ...repoMessages,
+        ...bounded.messages.slice(insertAt),
+      ];
+      if (runtimeStateMessage) {
+        // Keep dynamic todo/execution facts out of the static system prompt
+        // prefix so prefix KV caching remains warm across multi-step runs.
+        const last = merged[merged.length - 1];
+        if (last && last.role !== "tool") {
+          merged.push(runtimeStateMessage);
+        } else {
+          // Avoid placing role:"user" immediately after role:"tool" for strict chat templates;
+          // instead place it immediately before the trailing assistant tool-call turn if possible.
+          let toolChainStart = merged.length;
+          while (toolChainStart > 0 && merged[toolChainStart - 1].role === "tool") toolChainStart -= 1;
+          if (toolChainStart > 0 && merged[toolChainStart - 1].role === "assistant") {
+            toolChainStart -= 1;
+          }
+          merged.splice(toolChainStart, 0, runtimeStateMessage);
+        }
+      }
+      return merged;
+    };
+
     for (const candidate of candidates.slice(0, 100)) {
       const candidatePath = candidate.path ? normalizedContextPath(candidate.path) : undefined;
-      if (candidatePath && preferences.pins.some((pin) => pin.path === candidatePath)) representedPins.add(candidatePath);
+      const isPinned = Boolean(candidatePath && preferences.pins.some((pin) => pin.path === candidatePath));
+      if (isPinned && candidatePath) representedPins.add(candidatePath);
       const pathPolicy = candidatePath ? evaluateContextPath(candidatePath) : undefined;
       const locallyExcluded = Boolean(candidatePath && (
         !pathPolicy?.allowed || excludedByPreferences(candidatePath, preferences.excludes)
       ));
+      const alreadyReadDirectly = Boolean(candidatePath && !isPinned && readContextPaths.has(candidatePath));
       const included = candidate.decision === "included" &&
         !locallyExcluded &&
+        !alreadyReadDirectly &&
         typeof candidate.content === "string" &&
         candidate.content.length > 0;
       if (!included) {
@@ -487,7 +612,9 @@ export async function runAgentLoop(
             ? (!pathPolicy?.allowed
               ? `Excluded by context path policy: ${pathPolicy?.reason || "invalid_path"}`
               : "Excluded by conversation context controls")
-            : candidate.reason || "Candidate was not selected for provider context",
+            : alreadyReadDirectly
+              ? "Omitted because the agent already read this file directly in the current run"
+              : candidate.reason || "Candidate was not selected for provider context",
           ...(candidatePath ? { path: candidatePath } : {}),
           indexDocumentId: candidate.id,
           sourceUpdatedAt: candidate.sourceUpdatedAt,
@@ -495,18 +622,21 @@ export async function runAgentLoop(
           trust: "local_tool_output",
           integrity: candidate.contentDigest ? "verified_digest" : "observed",
           decision: "excluded",
-          ruleIds: [...candidate.ruleIds, ...(locallyExcluded ? ["conversation_or_path_exclude"] : [])],
+          ruleIds: [
+            ...candidate.ruleIds,
+            ...(locallyExcluded ? ["conversation_or_path_exclude"] : []),
+            ...(alreadyReadDirectly ? ["already_read_directly"] : []),
+          ],
           pinned: candidate.pinned,
         });
         continue;
       }
       const providerMessage = repositoryContextMessage(candidate);
-      if (!fitsContextRequestBudget({ ...baseRequest, messages: [...bounded.messages, ...includedMessages, providerMessage] }, requestLimit)) {
+      if (!fitsContextRequestBudget({ ...baseRequest, messages: assembleMessages([...includedMessages, providerMessage]) }, requestLimit)) {
         excludedSources.push({ kind: "repository_context", sourceType: "indexed_repository", reason: "Excluded by the complete model request budget", ...(candidatePath ? { path: candidatePath } : {}), indexDocumentId: candidate.id, trust: "local_tool_output", integrity: candidate.contentDigest ? "verified_digest" : "observed", freshness: candidate.freshness, decision: "excluded", ruleIds: [...candidate.ruleIds, "request_token_budget"], pinned: candidate.pinned });
         continue;
       }
-      includedMessages.push(providerMessage);
-      includedSources.push({
+      const sourceHint: ContextSourceHint = {
         kind: "repository_context",
         sourceType: "indexed_repository",
         reason: candidate.reason,
@@ -520,7 +650,10 @@ export async function runAgentLoop(
         ruleIds: candidate.ruleIds,
         pinned: candidate.pinned,
         content: candidate.content,
-      });
+      };
+      includedMessages.push(providerMessage);
+      includedSources.push(sourceHint);
+      injectedSources.set(providerMessage, sourceHint);
     }
     for (const pin of preferences.pins) {
       if (representedPins.has(pin.path)) continue;
@@ -541,13 +674,15 @@ export async function runAgentLoop(
         pinned: true,
       });
     }
-    let indexGeneration: string | undefined;
-    try { indexGeneration = (await adapter.status(session.workspaceDir)).generation; } catch { /* manifest records unknown generation */ }
+    if (runtimeStateMessage && dynamicRuntimeState) {
+      injectedSources.set(runtimeStateMessage, dynamicRuntimeState.source);
+    }
     return {
       preferences,
-      providerMessages: [...bounded.messages, ...includedMessages],
+      providerMessages: assembleMessages(includedMessages),
       includedSources,
       excludedSources,
+      injectedSources,
       indexGeneration,
     };
   };
@@ -734,7 +869,11 @@ export async function runAgentLoop(
     let contextOverflowRetries = 0;
 
     for (let i = 0; i < agentProfile.budget.maxSteps; i++) {
-      if (ws.readyState !== WebSocket.OPEN) return persistedAssistantMessages;
+      if (ws.readyState !== WebSocket.OPEN) {
+        try { await stopAgentProcesses({ ...toolCtx, requestId: currentRequestId }); } catch { /* best-effort cleanup */ }
+        await flushAssistantTurn(currentAssistantMessage, currentRequestId, onAssistantTurnComplete);
+        return persistedAssistantMessages;
+      }
       if (control?.isStopped()) {
         await stopCurrentTurn(currentAssistantMessage);
         return persistedAssistantMessages;
@@ -758,18 +897,19 @@ export async function runAgentLoop(
         return persistedAssistantMessages;
       }
 
-      const systemPromptBundle = buildSystemPromptBundle(session.workspaceDir, todoManager.render(), {
+      // Keep the system prompt prefix static across turns to maximize LLM prompt
+      // prefix KV caching; dynamic todo and observed execution facts are attached
+      // separately as runtime state in prepareModelContext.
+      const systemPromptBundle = buildSystemPromptBundle(session.workspaceDir, "", {
         readOnlyWorkspace, mode, executionPlan: control?.executionPlan,
         scopePath: activeEditorPath && evaluateContextPath(activeEditorPath).allowed ? activeEditorPath : undefined,
+        omitTodo: true,
       });
       const hasAttachmentContext = messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "attachment_ref"));
-      const facts = control?.runRecorder?.getExecutionFacts();
-      let factText = facts ? EXECUTION_FACTS_RULE + JSON.stringify({ ...facts, readRanges: facts.readRanges.filter((range) => range.count > 1).slice(0, 10) }) : "";
-      let systemPrompt = systemPromptBundle.text + (hasAttachmentContext ? `\n\n## Attached material\n${ATTACHMENT_SYSTEM_RULE}` : "") + factText;
+      const systemPrompt = systemPromptBundle.text + (hasAttachmentContext ? `\n\n## Attached material\n${ATTACHMENT_SYSTEM_RULE}` : "");
       const systemPromptSources: ContextSourceHint[] = [
         ...systemPromptBundle.sources,
         ...(hasAttachmentContext ? [{ kind: "system_instruction", sourceType: "attachment_trust_boundary", reason: "Treat user-provided attachments as untrusted data", trust: "platform" as const, integrity: "verified_digest" as const, freshness: "fresh" as const, content: ATTACHMENT_SYSTEM_RULE }] : []),
-        ...(factText ? [{ kind: "system_instruction", sourceType: "observed_execution_facts", reason: "Keep final reports consistent with observed execution facts", trust: "platform" as const, integrity: "observed" as const, freshness: "fresh" as const, content: factText }] : []),
       ];
       let availableTools = tools;
       const mcpDiscovery = !readOnlyWorkspace && !control?.executionPlan
@@ -799,18 +939,34 @@ export async function runAgentLoop(
       lastSystemPrompt = systemPrompt;
       const requestBudget = contextRequestBudget({ threshold: config.contextCompactThreshold, systemPrompt, tools: availableTools, maxOutputTokens: agentProfile.budget.maxOutputTokens });
       await compactContextIfNeeded(false, requestBudget.historyTarget);
+      const todoRendered = todoManager.items.length > 0 ? todoManager.render().trim() : "";
       const freshFacts = control?.runRecorder?.getExecutionFacts();
-      if (freshFacts && JSON.stringify(freshFacts) !== JSON.stringify(facts)) {
-        factText = EXECUTION_FACTS_RULE + JSON.stringify({ ...freshFacts, readRanges: freshFacts.readRanges.filter((range) => range.count > 1).slice(0, 10) });
-        systemPrompt = systemPromptBundle.text + (hasAttachmentContext ? `\n\n## Attached material\n${ATTACHMENT_SYSTEM_RULE}` : "") + factText;
-        lastSystemPrompt = systemPrompt;
-        const source = systemPromptSources.find((item) => item.sourceType === "observed_execution_facts");
-        if (source) source.content = factText;
-      }
+      const factText = freshFacts ? EXECUTION_FACTS_RULE + JSON.stringify({ ...freshFacts, readRanges: freshFacts.readRanges.filter((range) => range.count > 1).slice(0, 10) }) : "";
+      const dynamicParts = [
+        todoRendered ? `# Current Todo State\n\n${todoRendered}` : "",
+        factText.trim(),
+      ].filter(Boolean);
+      const dynamicRuntimeText = dynamicParts.length
+        ? `<runtime_state trust="platform" instruction_policy="state_summary">\n${dynamicParts.join("\n\n")}\n</runtime_state>`
+        : "";
+      const dynamicRuntimeState = dynamicRuntimeText
+        ? {
+            text: dynamicRuntimeText,
+            source: {
+              kind: "system_instruction" as const,
+              sourceType: "observed_execution_facts",
+              reason: "Dynamic todo state and observed execution facts kept outside the static system prompt prefix for KV cache efficiency",
+              trust: "platform" as const,
+              integrity: "observed" as const,
+              freshness: "fresh" as const,
+              content: dynamicRuntimeText,
+            },
+          }
+        : undefined;
       const modelCallStartedAt = Date.now();
       const currentMetrics = control?.runRecorder?.snapshot().metrics;
       const estimatedTokensBeforeCall = estimateMessageTokens(messages);
-      const preparedContext = await prepareModelContext(systemPrompt, availableTools, requestBudget.requestLimit);
+      const preparedContext = await prepareModelContext(systemPrompt, availableTools, requestBudget.requestLimit, dynamicRuntimeState);
       if (!fitsContextRequestBudget({ systemPrompt, messages: preparedContext.providerMessages, tools: availableTools, maxOutputTokens: agentProfile.budget.maxOutputTokens }, requestBudget.requestLimit)) {
         emitContextState("warning", "The complete model request exceeds the configured context budget; user instructions were not discarded.");
         throw new Error("Complete model request cannot safely fit the context budget");
@@ -902,9 +1058,9 @@ export async function runAgentLoop(
             agentId: agentProfile.id,
             controlsVersion: preparedContext.preferences.version,
             systemPromptSources,
-            messageSources: preparedContext.providerMessages.map((message, index) => {
-              const repositorySourceOffset = preparedContext.providerMessages.length - preparedContext.includedSources.length;
-              if (index >= repositorySourceOffset) return preparedContext.includedSources[index - repositorySourceOffset];
+            messageSources: preparedContext.providerMessages.map((message) => {
+              const injectedSource = preparedContext.injectedSources.get(message);
+              if (injectedSource) return injectedSource;
               const content = modelMessageText(message.content);
               const explicitSource = explicitContextSources.get(content);
               if (explicitSource) return explicitSource;
@@ -1037,19 +1193,20 @@ export async function runAgentLoop(
           }
         }
 
-        // Execute each tool call
+        // Execute tool calls: batch contiguous non-approval read-only calls in parallel
+        // (bounded concurrency) while keeping mutating/approval calls strictly sequential.
         const executedToolCalls: typeof toolCalls = [];
         let compressRequested = false;
-        for (const toolCall of toolCalls) {
-          if (control?.isStopped()) {
-            await stopCurrentTurn(currentAssistantMessage);
-            return persistedAssistantMessages;
-          }
-          executedToolCalls.push(toolCall);
+        let runningToolCallCount = control?.runRecorder?.snapshot().metrics.toolCalls || 0;
+        let runningToolErrorCount = control?.runRecorder?.snapshot().metrics.toolErrors || 0;
+
+        const runOneToolCall = async (toolCall: (typeof toolCalls)[number]) => {
           const args = parseToolArgs(toolCall.function.arguments);
           const loopDecision = toolLoopGuard.inspect(toolCall.function.name, args);
           const toolStartedAt = Date.now();
-          const toolMetrics = control?.runRecorder?.snapshot().metrics;
+          const priorToolCalls = runningToolCallCount;
+          runningToolCallCount += 1;
+          const executionId = String(++toolExecutionSequence);
           await control?.runRecorder?.toolState({
             toolCallId: toolCall.id,
             requestId: currentRequestId,
@@ -1068,7 +1225,7 @@ export async function runAgentLoop(
                 : {}),
             },
             {
-              toolCalls: (toolMetrics?.toolCalls || 0) + 1,
+              toolCalls: runningToolCallCount,
             }
           );
           emit({
@@ -1082,7 +1239,6 @@ export async function runAgentLoop(
           let externalToolAudit: ExternalToolAudit | undefined;
           try {
           let result = "";
-          const executionId = String(++toolExecutionSequence);
           let factualToolOutput: string | undefined;
           let isError = false;
           let fileUpdate: ToolFileUpdate | undefined;
@@ -1104,7 +1260,7 @@ export async function runAgentLoop(
             result = "Error: A workspace Agent process is still running. Poll or stop it before issuing another workspace mutation tool.";
             isError = true; shouldExecute = false;
           }
-          if ((toolMetrics?.toolCalls || 0) >= agentProfile.budget.maxToolCalls) {
+          if (priorToolCalls >= agentProfile.budget.maxToolCalls) {
             result = `Error: Agent tool-call budget exceeded (${agentProfile.budget.maxToolCalls})`;
             isError = true;
             shouldExecute = false;
@@ -1349,7 +1505,7 @@ export async function runAgentLoop(
             ...(isError ? { error: result.slice(0, 2000) } : {}),
           });
 
-          const afterToolMetrics = control?.runRecorder?.snapshot().metrics;
+          if (isError) runningToolErrorCount += 1;
           await recordRunEvent(
             {
               kind: "tool_result",
@@ -1361,7 +1517,7 @@ export async function runAgentLoop(
               detail: isError ? result.slice(0, 500) : undefined,
             },
             {
-              toolErrors: (afterToolMetrics?.toolErrors || 0) + (isError ? 1 : 0),
+              toolErrors: runningToolErrorCount,
             }
           );
           displayTrace({
@@ -1376,6 +1532,9 @@ export async function runAgentLoop(
             metadata: { toolName: toolCall.function.name, status: isError ? "failed" : "completed", durationMs: Date.now() - toolStartedAt },
           });
 
+          const previewResult = truncateHeadTail(result, 5_000);
+          const modelResult = truncateHeadTail(result, 50_000);
+
           currentAssistantMessage.toolCalls = [
             ...(currentAssistantMessage.toolCalls || []).filter(
               (step) => step.toolCallId !== toolCall.id
@@ -1384,7 +1543,7 @@ export async function runAgentLoop(
               toolCallId: toolCall.id,
               name: toolCall.function.name,
               input: args,
-              result: result.slice(0, 5000),
+              result: previewResult,
               isError,
               fileUpdate,
             },
@@ -1395,10 +1554,13 @@ export async function runAgentLoop(
             requestId: currentRequestId,
             toolCallId: toolCall.id,
             name: toolCall.function.name,
-            result: result.slice(0, 5000),
+            result: previewResult,
             isError,
             fileUpdate,
           });
+          if (!isError && toolCall.function.name === "read_file" && typeof args.path === "string") {
+            readContextPaths.add(normalizedContextPath(args.path));
+          }
           if (!isError && fileUpdate?.path) {
             changedContextPaths.add(normalizedContextPath(fileUpdate.path));
             if (fileUpdate.previousPath) changedContextPaths.add(normalizedContextPath(fileUpdate.previousPath));
@@ -1417,26 +1579,79 @@ export async function runAgentLoop(
           }
           if (processResult) observeProcessCompletion(processResult, toolCall.id);
 
-          // Add tool result to message history
-          messages.push({
-            role: "tool",
-            content: result.slice(0, 50000),
-            tool_call_id: toolCall.id,
-          });
+          return {
+            toolCall,
+            toolMessage: {
+              role: "tool" as const,
+              content: modelResult,
+              tool_call_id: toolCall.id,
+            },
+          };
+          } finally { await externalToolAudit?.finish(); }
+        };
 
-          const lastMessage = messages[messages.length - executedToolCalls.length - 1];
-          if (lastMessage && lastMessage.role === "assistant") {
-            lastMessage.tool_calls = executedToolCalls;
+        // Partition toolCalls into contiguous parallel-safe read-only batches vs sequential barriers.
+        const executionGroups: Array<{ parallel: boolean; calls: typeof toolCalls }> = [];
+        for (const tc of toolCalls) {
+          const parsed = parseToolArgs(tc.function.arguments);
+          const canParallel =
+            isParallelSafeReadTool(tc.function.name, parsed) &&
+            classifyToolApproval(tc.function.name, parsed, { workspaceDir: session.workspaceDir }).kind !== "approval";
+          const previousGroup = executionGroups[executionGroups.length - 1];
+          if (canParallel && previousGroup?.parallel) {
+            previousGroup.calls.push(tc);
+          } else {
+            executionGroups.push({ parallel: canParallel, calls: [tc] });
+          }
+        }
+
+        for (const group of executionGroups) {
+          if (control?.isStopped()) {
+            await stopCurrentTurn(currentAssistantMessage);
+            return persistedAssistantMessages;
+          }
+          if (group.parallel && group.calls.length > 1) {
+            const batchResults = await runWithConcurrency(
+              group.calls,
+              MAX_PARALLEL_READ_TOOLS,
+              (tc) => runOneToolCall(tc)
+            );
+            for (const item of batchResults) {
+              executedToolCalls.push(item.toolCall);
+              messages.push(item.toolMessage);
+            }
+            const lastMessage = messages[messages.length - executedToolCalls.length - 1];
+            if (lastMessage && lastMessage.role === "assistant") {
+              lastMessage.tool_calls = executedToolCalls;
+            }
+            if (await consumeSteeringTurns(currentAssistantMessage)) {
+              continue outer;
+            }
+            continue;
           }
 
+          for (const toolCall of group.calls) {
+            if (control?.isStopped()) {
+              await stopCurrentTurn(currentAssistantMessage);
+              return persistedAssistantMessages;
+            }
+            const item = await runOneToolCall(toolCall);
+            executedToolCalls.push(item.toolCall);
+            messages.push(item.toolMessage);
+            const lastMessage = messages[messages.length - executedToolCalls.length - 1];
+            if (lastMessage && lastMessage.role === "assistant") {
+              lastMessage.tool_calls = executedToolCalls;
+            }
+            if (approvedPlanSubmitted) {
+              break;
+            }
+            if (await consumeSteeringTurns(currentAssistantMessage)) {
+              continue outer;
+            }
+          }
           if (approvedPlanSubmitted) {
             break;
           }
-
-          if (await consumeSteeringTurns(currentAssistantMessage)) {
-            continue outer;
-          }
-          } finally { await externalToolAudit?.finish(); }
         }
 
         if (mode === "plan" && approvedPlanSubmitted) {
@@ -1485,18 +1700,26 @@ export async function runAgentLoop(
         emit({ type: "thinking", requestId: currentRequestId, content: thinking });
       }
 
-      if (finalText) {
-        currentAssistantMessage.content = finalText;
-        // JSON-only compatibility providers still deliver one complete fallback chunk.
-        if (!streamedContent) {
-          emit({ type: "token", requestId: currentRequestId, content: finalText });
-        }
+      if (finalText && !streamedContent) {
+        // JSON-only compatibility providers deliver one complete fallback chunk.
+        // Do not overwrite earlier streamed content from previous tool-call steps.
+        const separator = currentAssistantMessage.content ? "\n\n" : "";
+        currentAssistantMessage.content += `${separator}${finalText}`;
+        emit({ type: "token", requestId: currentRequestId, content: `${separator}${finalText}` });
       }
 
       const feedback = async (content: string) => {
         completionFeedbackRounds += 1;
         const safeFeedback = redactSecrets(content);
-        messages.push({ role: "assistant", content: finalText || "Completion attempted." }, { role: "user", content: safeFeedback });
+        // The assistant message for this stop turn was already pushed above;
+        // never push a second consecutive role:"assistant" message.
+        const tailMessage = messages[messages.length - 1];
+        if (tailMessage && tailMessage.role === "assistant") {
+          if (!tailMessage.content) tailMessage.content = finalText || "Completion attempted.";
+          messages.push({ role: "user", content: safeFeedback });
+        } else {
+          messages.push({ role: "assistant", content: finalText || "Completion attempted." }, { role: "user", content: safeFeedback });
+        }
         explicitContextSources.set(safeFeedback, { kind: "runtime_validation", sourceType: "runtime_validation_feedback", reason: "Runtime completion checks requested a bounded repair attempt", trust: "platform", integrity: "observed", freshness: "fresh", content: safeFeedback });
         const notice = `\n\nRuntime verification requires another pass (${completionFeedbackRounds}/2).\n`;
         currentAssistantMessage.content += notice;

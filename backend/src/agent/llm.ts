@@ -6,11 +6,23 @@ import {
 } from "./types.js";
 import { ChatAttachmentError, isChatAttachmentRef, readChatAttachment } from "../chat/attachments.js";
 import { redactSecrets } from "./secretRedaction.js";
+import { ProviderRequestError } from "./providerErrors.js";
 
 const MAX_TEXT_PART_BYTES = 128 * 1024;
 const MAX_REQUEST_ATTACHMENTS = 4;
 const MAX_REQUEST_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+const DEFAULT_REQUEST_TIMEOUT_MS = 90_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function resolvePositiveTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
+  if (envValue) {
+    const parsed = Number(envValue);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return fallback;
+}
 type ProviderContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } }
@@ -31,6 +43,8 @@ export interface ChatCompletionOptions {
   frequencyPenalty?: number;
   presencePenalty?: number;
   stream?: boolean;
+  includeUsage?: boolean;
+  requestTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -132,6 +146,9 @@ function buildRequestBody(options: ChatCompletionOptions): Record<string, unknow
   }
   if (typeof options.stream === "boolean") {
     body.stream = options.stream;
+    if (options.stream && options.includeUsage === true) {
+      body.stream_options = { include_usage: true };
+    }
   }
   if (options.tools?.length) {
     body.tools = options.tools;
@@ -144,17 +161,51 @@ export async function callChatCompletion(
   options: ChatCompletionOptions
 ): Promise<Response> {
   const headers = buildHeaders(options.apiKey);
-  return fetch(`${options.apiUrl}/chat/completions`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(buildRequestBody(options)),
-    signal: options.signal,
-  });
+  const timeoutMs = resolvePositiveTimeoutMs(
+    options.requestTimeoutMs,
+    process.env.LLM_REQUEST_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_MS
+  );
+  const controller = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => controller.abort(options.signal?.reason);
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort(options.signal.reason);
+    else options.signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Provider request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  try {
+    return await fetch(`${options.apiUrl}/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(buildRequestBody(options)),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    options.signal?.removeEventListener("abort", onParentAbort);
+    if (timedOut && !options.signal?.aborted) {
+      throw new ProviderRequestError({
+        code: "timeout",
+        message: `Provider request timed out waiting for response headers (${timeoutMs}ms)`,
+        attempts: 1,
+        retryable: true,
+        recoverable: true,
+        cause: error,
+      });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export interface ChatCompletionStreamCallbacks {
   onContentDelta?: (delta: string) => void;
   onReasoningDelta?: (delta: string) => void;
+  streamIdleTimeoutMs?: number;
 }
 
 interface StreamToolCallDelta {
@@ -206,7 +257,12 @@ export async function readChatCompletionResponse(
   let usage: OpenAIResponse["usage"];
   const toolCalls = new Map<number, OpenAIToolCall>();
 
-  for await (const payload of readSseData(response.body, signal)) {
+  const idleTimeoutMs = resolvePositiveTimeoutMs(
+    callbacks.streamIdleTimeoutMs,
+    process.env.LLM_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_MS
+  );
+  for await (const payload of readSseData(response.body, signal, idleTimeoutMs)) {
     if (payload === "[DONE]") break;
     let chunk: ChatCompletionStreamChunk;
     try {
@@ -220,7 +276,8 @@ export async function readChatCompletionResponse(
     if (chunk.usage) usage = chunk.usage;
     const choice = chunk.choices?.[0];
     if (!choice) continue;
-    if (choice.finish_reason !== undefined) finishReason = choice.finish_reason;
+    // Preserve an earlier terminal finish_reason when a trailing usage chunk sends null.
+    if (choice.finish_reason) finishReason = choice.finish_reason;
 
     if (choice.message) {
       if (choice.message.reasoning_content) {
@@ -284,7 +341,8 @@ export async function readChatCompletionResponse(
 
 async function* readSseData(
   body: ReadableStream<Uint8Array>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS
 ): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -294,10 +352,45 @@ async function* readSseData(
   };
   signal?.addEventListener("abort", cancel, { once: true });
 
+  const readChunkWithTimeout = async () => {
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    try {
+      const result = await Promise.race([
+        reader.read(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new ProviderRequestError({
+              code: "timeout",
+              message: `Provider SSE stream stalled without data for ${idleTimeoutMs}ms`,
+              attempts: 1,
+              retryable: true,
+              recoverable: true,
+            }));
+            void reader.cancel("stream_idle_timeout").catch(() => undefined);
+          }, idleTimeoutMs);
+        }),
+      ]);
+      if (timedOut) {
+        throw new ProviderRequestError({
+          code: "timeout",
+          message: `Provider SSE stream stalled without data for ${idleTimeoutMs}ms`,
+          attempts: 1,
+          retryable: true,
+          recoverable: true,
+        });
+      }
+      return result;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   try {
     while (true) {
       signal?.throwIfAborted();
-      const { value, done } = await reader.read();
+      const { value, done } = await readChunkWithTimeout();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       buffer = buffer.replace(/\r\n/g, "\n");

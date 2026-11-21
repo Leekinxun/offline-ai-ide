@@ -1,6 +1,7 @@
 import childProcess from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CodexSandboxClient, type CodexSandboxRpcClient } from "./codexSandboxClient.js";
@@ -37,6 +38,7 @@ interface VerifiedRuntime { root: string; executable: string; fingerprint: strin
 interface NativeHooks {
   platform?: NodeJS.Platform;
   arch?: string;
+  osRelease?: string;
   env?: NodeJS.ProcessEnv;
   backendRoot?: string;
   runtimeRoot?: string;
@@ -54,14 +56,25 @@ let verifiedRuntime: VerifiedRuntime | undefined;
 let readiness: { fingerprint: string; mode: SandboxMode; available: boolean } | undefined;
 let pendingProbe: Promise<WindowsNativeSandboxCapability> | undefined;
 let setupPending = false;
+let workspaceInventoryCache: { workspace: string; rootMtimeMs: number; expiresAt: number; entries: Array<[string, "read" | "deny"]> } | undefined;
+const WORKSPACE_INVENTORY_CACHE_TTL_MS = 5_000;
+const DEPENDENCY_CACHE_DIRS = new Set(["node_modules", ".pnpm-store", ".venv", "venv", "__pycache__"]);
 interface NativeLeaseRecord { version: 1; backendPid: number; supervisorPid?: number; nonce: string; cancelled?: boolean }
 interface NativeLease { cancel: () => void; onSpawn: (pid: number) => void; release: () => void }
 
 export function setWindowsNativeSandboxTestHooks(value: NativeHooks | undefined): void {
-  hooks = value ?? {}; locations = undefined; verifiedRuntime = undefined; readiness = undefined; pendingProbe = undefined; setupPending = false;
+  hooks = value ?? {}; locations = undefined; verifiedRuntime = undefined; readiness = undefined; pendingProbe = undefined; setupPending = false; workspaceInventoryCache = undefined;
 }
 function platform(): NodeJS.Platform { return hooks.platform ?? process.platform; }
 function environment(): NodeJS.ProcessEnv { return hooks.env ?? process.env; }
+export function isLegacyWindowsRelease(release = hooks.osRelease ?? os.release()): boolean {
+  return platform() === "win32" && /^6\.[0-3]\./.test(release);
+}
+export function isLegacyWindowsCompatShellEnabled(): boolean {
+  return isLegacyWindowsRelease()
+    && sourceValue("CREWFORGE_DESKTOP") === "1"
+    && sourceValue("CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL") === "1";
+}
 function sourceValue(key: string): string | undefined {
   const source = environment(); return source[Object.keys(source).find((candidate) => candidate.toUpperCase() === key.toUpperCase()) ?? key];
 }
@@ -329,6 +342,14 @@ function decodeReadiness(value: unknown): "ready" | "notConfigured" | "updateReq
 /** Probe never provisions users, permissions or firewall rules, and never requests UAC. */
 export async function probeWindowsNativeSandbox(): Promise<WindowsNativeSandboxCapability> {
   if (platform() !== "win32") return capability("unsupported", "unsupported_platform", "The native Windows sandbox is available only on Windows");
+  if (isLegacyWindowsRelease()) {
+    readiness = undefined;
+    return capability(
+      "unsupported",
+      "legacy_windows_unsupported",
+      "Windows 7/8 does not support the Codex AppContainer sandbox or WSL2; use structured file tools or explicitly enable Windows 7 compatibility shell mode (unsandboxed, approval-gated)"
+    );
+  }
   if (setupPending) return capability("notConfigured", "setup_pending", "Windows sandbox setup is in progress");
   if (pendingProbe) return structuredClone(await pendingProbe);
   const operation = (async () => {
@@ -356,6 +377,26 @@ export async function probeWindowsNativeSandbox(): Promise<WindowsNativeSandboxC
   })();
   pendingProbe = operation;
   try { return structuredClone(await operation); } finally { if (pendingProbe === operation) pendingProbe = undefined; }
+}
+
+/**
+ * Execution fast-path: reuses a verified readiness state without spawning a fresh
+ * codex.exe app-server RPC process on every command, while still verifying runtime
+ * integrity and base config integrity synchronously.
+ */
+export async function ensureWindowsNativeSandboxReady(): Promise<WindowsNativeSandboxCapability> {
+  if (platform() === "win32" && !isLegacyWindowsRelease() && !setupPending && readiness?.available && locations) {
+    try {
+      const runtime = requireRuntime(locations);
+      const mode = sandboxMode();
+      if (mode === "elevated" && readiness.fingerprint === runtime.fingerprint && readiness.mode === mode && hasBaseConfig(locations, mode)) {
+        return capability("ready");
+      }
+    } catch {
+      readiness = undefined;
+    }
+  }
+  return probeWindowsNativeSandbox();
 }
 
 function literalGrant(workspace: string, candidate: string): string {
@@ -397,16 +438,43 @@ function filesystemEntries(local: NativeLocations, workspace: string, writes: st
     const secret = path.join(userHome, name);
     if (fs.existsSync(secret)) entries.set(secret, "deny");
   }
-  const stack = [{ dir: workspace, depth: 0 }]; let count = 0;
-  while (stack.length) {
-    const { dir, depth } = stack.pop()!;
-    if (depth > 32 || count > 100_000) throw new Error("Workspace protected-path inventory exceeds the native sandbox limit; use a smaller workspace or WSL");
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (++count > 100_000) throw new Error("Workspace protected-path inventory exceeds the native sandbox limit; use a smaller workspace or WSL");
-      const target = path.join(dir, entry.name); const access = protectedName(entry.name);
-      if (access) { entries.set(target, access); continue; }
-      if (entry.isDirectory() && !entry.isSymbolicLink()) stack.push({ dir: target, depth: depth + 1 });
+  const rootMtimeMs = fs.statSync(workspace).mtimeMs;
+  const now = Date.now();
+  if (
+    workspaceInventoryCache &&
+    workspaceInventoryCache.workspace === workspace &&
+    workspaceInventoryCache.rootMtimeMs === rootMtimeMs &&
+    now < workspaceInventoryCache.expiresAt
+  ) {
+    for (const [target, access] of workspaceInventoryCache.entries) {
+      if (fs.existsSync(target)) entries.set(target, access);
     }
+  } else {
+    const scanned: Array<[string, "read" | "deny"]> = [];
+    const stack: Array<{ dir: string; depth: number; maxSubDepth?: number }> = [{ dir: workspace, depth: 0 }];
+    let count = 0;
+    while (stack.length) {
+      const { dir, depth, maxSubDepth } = stack.pop()!;
+      if (depth > 32 || count > 100_000) throw new Error("Workspace protected-path inventory exceeds the native sandbox limit; use a smaller workspace or WSL");
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (++count > 100_000) throw new Error("Workspace protected-path inventory exceeds the native sandbox limit; use a smaller workspace or WSL");
+        const target = path.join(dir, entry.name); const access = protectedName(entry.name);
+        if (access) { entries.set(target, access); scanned.push([target, access]); continue; }
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        if (maxSubDepth !== undefined) {
+          if (maxSubDepth > 0) stack.push({ dir: target, depth: depth + 1, maxSubDepth: maxSubDepth - 1 });
+          continue;
+        }
+        if (DEPENDENCY_CACHE_DIRS.has(entry.name.toLowerCase())) {
+          // Inspect direct entries inside dependency caches for secret files without
+          // traversing 100k+ transitive package files on medium JS/Python projects.
+          stack.push({ dir: target, depth: depth + 1, maxSubDepth: 0 });
+        } else {
+          stack.push({ dir: target, depth: depth + 1 });
+        }
+      }
+    }
+    workspaceInventoryCache = { workspace, rootMtimeMs, expiresAt: now + WORKSPACE_INVENTORY_CACHE_TTL_MS, entries: scanned };
   }
   if (script) entries.set(script, "read");
   return entries;
@@ -503,8 +571,80 @@ function powershellCommand(options: WorkspaceProcessOptions, trustedPowerShell: 
   }
   return args[index + 1];
 }
-function scriptSource(command: string): string {
-  return `\uFEFF$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)\n$global:LASTEXITCODE = $null\ntry {\n& {\n${command}\n}\n$crownforgeCommandSucceeded = $?\n$crownforgeNativeExitCode = $global:LASTEXITCODE\nif ($null -ne $crownforgeNativeExitCode -and [int]$crownforgeNativeExitCode -ne 0) { exit ([int]$crownforgeNativeExitCode) }\nif (-not $crownforgeCommandSucceeded) { exit 1 }\nexit 0\n} catch {\n[Console]::Error.WriteLine($_.ToString())\nexit 1\n}\n`;
+function scriptSource(command: string, legacy = isLegacyWindowsRelease()): string {
+  const utf8Expr = legacy ? "New-Object System.Text.UTF8Encoding($false)" : "[System.Text.UTF8Encoding]::new($false)";
+  return `\uFEFF$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = ${utf8Expr}\n[Console]::InputEncoding = ${utf8Expr}\n$global:LASTEXITCODE = $null\ntry {\n& {\n${command}\n}\n$crownforgeCommandSucceeded = $?\n$crownforgeNativeExitCode = $global:LASTEXITCODE\nif ($null -ne $crownforgeNativeExitCode -and [int]$crownforgeNativeExitCode -ne 0) { exit ([int]$crownforgeNativeExitCode) }\nif (-not $crownforgeCommandSucceeded) { exit 1 }\nexit 0\n} catch {\n[Console]::Error.WriteLine($_.ToString())\nexit 1\n}\n`;
+}
+
+/**
+ * Explicit Windows 7/8 compatibility executor (unsandboxed, approval-gated).
+ * Windows 7 lacks AppContainer/Codex sandbox and WSL2. This path preserves
+ * minimal sanitized env, PS 2.0 compatibility, wall-time limits, and temp cleanup,
+ * while explicitly never claiming OS-level filesystem/network isolation.
+ */
+export function prepareLegacyWindowsCompatProcess(options: WorkspaceProcessOptions): PreparedWorkspaceProcess {
+  if (!isLegacyWindowsCompatShellEnabled()) {
+    throw new Error("Windows 7 compatibility shell execution is only available on legacy Windows when explicitly enabled");
+  }
+  if (options.signal?.aborted) throw new Error("Stopped before process execution");
+  const timeoutMs = options.limits?.wallTimeMs ?? options.timeoutMs ?? 120_000;
+  const maxOutputBytes = options.maxOutputBytes ?? 50_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0) {
+    throw new Error("Invalid Windows 7 compatibility process limits");
+  }
+  if (!options.executable || !path.isAbsolute(options.executable) || options.executable.includes("\0")) {
+    throw new Error("Command executable must be an absolute trusted tool path");
+  }
+  rejectSymlinkComponents(options.executable);
+  const executable = fs.realpathSync.native(options.executable);
+  if (!fs.statSync(executable).isFile()) throw new Error("Command executable is unavailable");
+  if (!(options.args ?? []).every((value) => typeof value === "string" && !value.includes("\0"))) {
+    throw new Error("Invalid process arguments");
+  }
+
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(environment())) {
+    if (value && SAFE_ENV.has(key.toUpperCase()) && !value.includes("\0")) {
+      env[key.toUpperCase()] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(options.env ?? {})) {
+    const upper = key.toUpperCase();
+    if (["NPM_CONFIG_USERCONFIG", "GIT_OPTIONAL_LOCKS", "GIT_PAGER"].includes(upper) || SAFE_ENV.has(upper)) {
+      if (!value.includes("\0")) env[upper] = value;
+    }
+  }
+  const powershell = windowsNativePowerShellExecutable();
+  env.PSMODULEPATH = path.join(path.dirname(powershell), "Modules");
+  env.NPM_CONFIG_USERCONFIG = "NUL";
+  env.GIT_OPTIONAL_LOCKS = "0";
+  env.GIT_PAGER = "";
+
+  const command = powershellCommand(options, powershell);
+  let scriptDir: string | undefined;
+  let target = executable;
+  let argv = [...(options.args ?? [])];
+  if (command !== undefined) {
+    if (Buffer.byteLength(command) > 2_097_152) throw new Error("Command source exceeds the script size limit");
+    scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "crownforge-win7-cmd-"));
+    const script = path.join(scriptDir, "command.ps1");
+    fs.writeFileSync(script, scriptSource(command), { flag: "wx", mode: 0o600 });
+    target = powershell;
+    argv = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script];
+  }
+  let cleaned = false;
+  return {
+    executable: target,
+    args: argv,
+    env,
+    timeoutMs,
+    maxOutputBytes,
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      try { if (scriptDir) fs.rmSync(scriptDir, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+    },
+  };
 }
 
 export function prepareWindowsNativeProcess(options: WorkspaceProcessOptions): PreparedWorkspaceProcess {

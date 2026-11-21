@@ -9,6 +9,7 @@ import { codeModeInstruction, resolveCodeExecutionContract } from "./executionCo
 import type { ContextSourceHint } from "./contextManifest.js";
 import { redactSecrets } from "./secretRedaction.js";
 import { getWindowsAgentSettings } from "../run/windowsAgentSettings.js";
+import { isLegacyWindowsCompatShellEnabled } from "./windowsNativeSandbox.js";
 
 const DEFAULT_BASE_INSTRUCTIONS = `# Role and Purpose
 
@@ -199,9 +200,11 @@ function loadPersistentContext(workspaceDir: string): string {
 
 function buildWorkspaceContext(workspaceDir: string, readOnlyWorkspace: boolean): string {
   const execution = process.platform === "win32"
-    ? getWindowsAgentSettings().environment === "native"
-      ? "\n- Agent commands use native Windows PowerShell in the Codex Windows sandbox. The compatibility tool named bash also runs PowerShell in this environment. Use PowerShell syntax and relative workspace paths; use Get-Location, Get-ChildItem and Get-Content for inspection. Use project-native Windows tools for builds and tests. Use process_start for long-running foreground tasks; a background PID marker does not prove completion because inherited output handles can keep the native session open after the shell exits. The native firewall blocks external connections by default; localhost isolation is not guaranteed. Network approval rules still apply to connections, and strict loopback isolation requires the optional WSL environment. Sandbox setup is a separate user action in desktop settings; do not attempt UAC, change sandbox configuration, or substitute an unrestricted process when execution is unavailable. Report the tool error instead of claiming a command ran."
-      : "\n- Agent commands use Linux Bash through WSL 2 in this same workspace. Use relative POSIX paths in commands; file tool paths stay relative to the workspace root. Windows executables and cmd.exe syntax are not the Agent execution environment. If WSL dependencies or isolation are unavailable, report the tool error instead of claiming a command ran."
+    ? isLegacyWindowsCompatShellEnabled()
+      ? "\n- Agent commands run on legacy Windows (Windows 7/8) via PowerShell 2.0+ in explicit approval-gated compatibility mode WITHOUT an OS AppContainer sandbox or WSL2. Keep scripts compatible with PowerShell 2.0 (avoid ::new(), Get-Content -Raw, and Get-Content -Tail). All workspace policy checks and user approval prompts still apply; do not claim OS sandbox isolation."
+      : getWindowsAgentSettings().environment === "native"
+        ? "\n- Agent commands use native Windows PowerShell in the Codex Windows sandbox. The compatibility tool named bash also runs PowerShell in this environment. Use PowerShell syntax and relative workspace paths; use Get-Location, Get-ChildItem and Get-Content for inspection. Use project-native Windows tools for builds and tests. Use process_start for long-running foreground tasks; a background PID marker does not prove completion because inherited output handles can keep the native session open after the shell exits. The native firewall blocks external connections by default; localhost isolation is not guaranteed. Network approval rules still apply to connections, and strict loopback isolation requires the optional WSL environment. Sandbox setup is a separate user action in desktop settings; do not attempt UAC, change sandbox configuration, or substitute an unrestricted process when execution is unavailable. Report the tool error instead of claiming a command ran."
+        : "\n- Agent commands use Linux Bash through WSL 2 in this same workspace. Use relative POSIX paths in commands; file tool paths stay relative to the workspace root. Windows executables and cmd.exe syntax are not the Agent execution environment. If WSL dependencies or isolation are unavailable, report the tool error instead of claiming a command ran."
     : "";
   return `# Workspace Context
 
@@ -262,7 +265,7 @@ export interface SystemPromptBundle {
 export function buildSystemPromptBundle(
   workspaceDir: string,
   todoState: string,
-  options?: { readOnlyWorkspace?: boolean; mode?: AgentMode; executionPlan?: ExecutionPlan; scopePath?: string; targetPath?: string; activePath?: string }
+  options?: { readOnlyWorkspace?: boolean; mode?: AgentMode; executionPlan?: ExecutionPlan; scopePath?: string; targetPath?: string; activePath?: string; omitTodo?: boolean }
 ): SystemPromptBundle {
   const readOnlyWorkspace = Boolean(options?.readOnlyWorkspace);
   const mode = options?.mode || "code";
@@ -271,7 +274,9 @@ export function buildSystemPromptBundle(
   const add = (text: string, source: ContextSourceHint) => { if (text.trim()) parts.push({ text, source }); };
   add(configuredBase, { kind: "system_instruction", sourceType: "platform_runtime", reason: "Configured agent role and operating instructions", trust: "platform", integrity: "verified_digest" });
   add(buildWorkspaceContext(workspaceDir, readOnlyWorkspace), { kind: "workspace_scope", sourceType: "runtime_workspace", reason: "Effective workspace capability boundary", trust: "platform", integrity: "verified_digest" });
-  add(buildTodoContext(todoState), { kind: "todo_state", sourceType: "runtime_todo", reason: "Current run task state", trust: "local_tool_output", integrity: "observed" });
+  if (!options?.omitTodo) {
+    add(buildTodoContext(todoState), { kind: "todo_state", sourceType: "runtime_todo", reason: "Current run task state", trust: "local_tool_output", integrity: "observed" });
+  }
   const instructionScope = options?.scopePath || options?.targetPath || options?.activePath;
   for (const guidance of loadWorkspaceGuidance(workspaceDir, instructionScope)) {
     add(guidance.text, {

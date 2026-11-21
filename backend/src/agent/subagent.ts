@@ -24,6 +24,7 @@ import { captureChangeSet } from "../chat/changeSets.js";
 import { TraceStore, type CollaborationEventReferences } from "../chat/traceStore.js";
 import { listMutationEvidenceGaps } from "../files/mutationRegistry.js";
 import { beginExternalToolEffects, type ExternalToolAudit } from "../chat/externalToolEffects.js";
+import { truncateHeadTail } from "./outputTruncation.js";
 
 import { getAllTools, runReadFile, TOOL_DISPATCH, type ToolHandler } from "./tools.js";
 import { TodoManager } from "./todoManager.js";
@@ -144,8 +145,11 @@ export async function runSubagent(
     return inheritedAuthorize(request);
   };
   const agentName = `subagent:${agentType}`;
-  // Every child retains a separate checkout and the existing ChangeSet lifecycle.
-  let worktree;
+  // Bash- or write-capable children require a separate managed worktree and
+  // ChangeSet lifecycle. Strictly read-only explore children (no bash/write tools)
+  // may inspect non-git desktop workspaces directly when worktree allocation fails.
+  const strictlyReadOnlyExplore = role === "explore" && !toolNames.has("bash");
+  let worktree: ReturnType<typeof createManagedWorktree> | undefined;
   const childRunId = createRunId();
   const traceStore = new TraceStore(workspaceDir);
   const references = (extra: Partial<CollaborationEventReferences> = {}): CollaborationEventReferences => ({
@@ -168,13 +172,18 @@ export async function runSubagent(
       toolCallId: lineage?.parentToolCallId,
     });
   } catch (error) {
-    traceStore.appendCollaboration({ action: "worktree_capture_failed", outcome: "failed", reasonCode: "allocation_failed", ...references() });
-    traceStore.appendCollaboration({ action: "spawn_failed", outcome: "failed", reasonCode: "worktree_unavailable", ...references() });
-    return `(subagent: isolated worktree allocation failed; refusing to run: ${error instanceof Error ? error.message : String(error)})`;
+    if (!strictlyReadOnlyExplore) {
+      traceStore.appendCollaboration({ action: "worktree_capture_failed", outcome: "failed", reasonCode: "allocation_failed", ...references() });
+      traceStore.appendCollaboration({ action: "spawn_failed", outcome: "failed", reasonCode: "worktree_unavailable", ...references() });
+      return `(subagent: isolated worktree allocation failed; refusing to run: ${error instanceof Error ? error.message : String(error)})`;
+    }
+    worktree = undefined;
   }
-  const childWorkspaceDir = worktree.path;
-  traceStore.appendCollaboration({ action: "worktree_capture_succeeded", outcome: "succeeded", ...references({ worktreeId: worktree.id }) });
-  traceStore.appendCollaboration({ action: "spawn_started", outcome: "started", status: "working", ...references({ worktreeId: worktree.id }) });
+  const childWorkspaceDir = worktree ? worktree.path : workspaceDir;
+  if (worktree) {
+    traceStore.appendCollaboration({ action: "worktree_capture_succeeded", outcome: "succeeded", ...references({ worktreeId: worktree.id }) });
+  }
+  traceStore.appendCollaboration({ action: "spawn_started", outcome: "started", status: "working", ...references(worktree ? { worktreeId: worktree.id } : {}) });
   const recorder = lineage
     ? new AgentRunRecorder(
         workspaceDir,
@@ -241,36 +250,38 @@ export async function runSubagent(
     output: string
   ): Promise<string> => {
     let changeSetSuffix = "";
-    const finalReferences = references({ worktreeId: worktree.id });
-    traceStore.appendCollaboration({ action: "change_set_capture_requested", outcome: "requested", ...finalReferences });
-    let changeSet: ReturnType<typeof captureChangeSet> | undefined;
-    try {
-      const mutationEvidenceGaps = listMutationEvidenceGaps(childWorkspaceDir, { runId: childRunId });
-      if (mutationEvidenceGaps.length && !mutationEvidenceBlocker) {
-        mutationEvidenceBlocker = `Mutation evidence incomplete: ${mutationEvidenceGaps.map((gap) => `${gap.path}:${gap.reason}`).join(", ")}`;
+    const finalReferences = references(worktree ? { worktreeId: worktree.id } : {});
+    if (worktree) {
+      traceStore.appendCollaboration({ action: "change_set_capture_requested", outcome: "requested", ...finalReferences });
+      let changeSet: ReturnType<typeof captureChangeSet> | undefined;
+      try {
+        const mutationEvidenceGaps = listMutationEvidenceGaps(childWorkspaceDir, { runId: childRunId });
+        if (mutationEvidenceGaps.length && !mutationEvidenceBlocker) {
+          mutationEvidenceBlocker = `Mutation evidence incomplete: ${mutationEvidenceGaps.map((gap) => `${gap.path}:${gap.reason}`).join(", ")}`;
+        }
+        changeSet = captureChangeSet(workspaceDir, worktree.id, { status, agentName, parentRunId: lineage?.parentRunId, parentTaskId: lineage?.parentTaskId, childRunId, toolCallId: lineage?.parentToolCallId, mutationEvidenceGaps });
+        changeSetSuffix = `\nChangeSet ${changeSet.id} (${changeSet.status})`;
+        await recorder?.event({ kind: "tool_result", label: "Subagent ChangeSet captured", detail: `${changeSet.id} (${changeSet.status})` });
+      } catch (error) {
+        updateManagedWorktreeMetadata(workspaceDir, worktree.id, "needs_attention", "pending");
+        changeSetSuffix = `\nChangeSet capture failed: ${error instanceof Error ? error.message : String(error)}`;
+        mutationEvidenceBlocker ||= `Mutation evidence capture failed: ${error instanceof Error ? error.message : String(error)}`;
+        await recorder?.event({ kind: "error", label: "Subagent ChangeSet capture failed", isError: true, detail: changeSetSuffix });
+        traceStore.appendCollaboration({ action: "change_set_capture_failed", outcome: "failed", status: "needs_attention", reasonCode: "capture_failed", ...finalReferences });
+        traceStore.appendCollaboration({ action: "verification_failed", outcome: "failed", status: "failed", reasonCode: "change_set_unavailable", ...finalReferences });
       }
-      changeSet = captureChangeSet(workspaceDir, worktree.id, { status, agentName, parentRunId: lineage?.parentRunId, parentTaskId: lineage?.parentTaskId, childRunId, toolCallId: lineage?.parentToolCallId, mutationEvidenceGaps });
-      changeSetSuffix = `\nChangeSet ${changeSet.id} (${changeSet.status})`;
-      await recorder?.event({ kind: "tool_result", label: "Subagent ChangeSet captured", detail: `${changeSet.id} (${changeSet.status})` });
-    } catch (error) {
-      updateManagedWorktreeMetadata(workspaceDir, worktree.id, "needs_attention", "pending");
-      changeSetSuffix = `\nChangeSet capture failed: ${error instanceof Error ? error.message : String(error)}`;
-      mutationEvidenceBlocker ||= `Mutation evidence capture failed: ${error instanceof Error ? error.message : String(error)}`;
-      await recorder?.event({ kind: "error", label: "Subagent ChangeSet capture failed", isError: true, detail: changeSetSuffix });
-      traceStore.appendCollaboration({ action: "change_set_capture_failed", outcome: "failed", status: "needs_attention", reasonCode: "capture_failed", ...finalReferences });
-      traceStore.appendCollaboration({ action: "verification_failed", outcome: "failed", status: "failed", reasonCode: "change_set_unavailable", ...finalReferences });
-    }
-    if (changeSet) {
-      const capturedReferences = { ...finalReferences, changeSetId: changeSet.id };
-      traceStore.appendCollaboration({ action: "change_set_capture_succeeded", outcome: "succeeded", status: changeSet.status, ...capturedReferences });
-      traceStore.appendCollaboration({ action: "change_set_result", outcome: changeSet.status === "needs_attention" ? "failed" : "succeeded", status: changeSet.status, ...capturedReferences });
-      traceStore.appendCollaboration({
-        action: mutationEvidenceBlocker || changeSet.status === "needs_attention" ? "verification_failed" : "verification_passed",
-        outcome: mutationEvidenceBlocker || changeSet.status === "needs_attention" ? "failed" : "succeeded",
-        status: mutationEvidenceBlocker || changeSet.status === "needs_attention" ? "failed" : "passed",
-        ...(mutationEvidenceBlocker ? { reasonCode: "mutation_evidence_incomplete" } : {}),
-        ...capturedReferences,
-      });
+      if (changeSet) {
+        const capturedReferences = { ...finalReferences, changeSetId: changeSet.id };
+        traceStore.appendCollaboration({ action: "change_set_capture_succeeded", outcome: "succeeded", status: changeSet.status, ...capturedReferences });
+        traceStore.appendCollaboration({ action: "change_set_result", outcome: changeSet.status === "needs_attention" ? "failed" : "succeeded", status: changeSet.status, ...capturedReferences });
+        traceStore.appendCollaboration({
+          action: mutationEvidenceBlocker || changeSet.status === "needs_attention" ? "verification_failed" : "verification_passed",
+          outcome: mutationEvidenceBlocker || changeSet.status === "needs_attention" ? "failed" : "succeeded",
+          status: mutationEvidenceBlocker || changeSet.status === "needs_attention" ? "failed" : "passed",
+          ...(mutationEvidenceBlocker ? { reasonCode: "mutation_evidence_incomplete" } : {}),
+          ...capturedReferences,
+        });
+      }
     }
     if (recorder && !recorderFinished) {
       recorderFinished = true;
@@ -334,7 +345,7 @@ export async function runSubagent(
       const executionContract = buildProviderExecutionContract({
         id: `${profile.id}:isolated-subagent`,
         permissions: profile.permissions.allow,
-        isolation: `managed_worktree:${worktree.id}`,
+        isolation: worktree ? `managed_worktree:${worktree.id}` : "readonly_workspace",
         tools: tools.map((tool) => tool.function.name),
       });
       const processed = await processModelTurn({
@@ -362,13 +373,18 @@ export async function runSubagent(
         contextAudit: {
           storeWorkspaceDir: workspaceDir,
           effectiveWorkspaceDir: childWorkspaceDir,
-          scope: {
-            kind: "managed_worktree",
-            scopeId: worktree.id,
-            worktreeId: worktree.id,
-            baseSha: worktree.baseSha,
-            headSha: worktree.head,
-          },
+          scope: worktree
+            ? {
+                kind: "managed_worktree",
+                scopeId: worktree.id,
+                worktreeId: worktree.id,
+                baseSha: worktree.baseSha,
+                headSha: worktree.head,
+              }
+            : {
+                kind: "workspace",
+                scopeId: "readonly-explore",
+              },
           purpose: "subagent",
           runId: recorder?.runId,
           conversationId: lineage?.parentConversationId,
@@ -592,7 +608,7 @@ export async function runSubagent(
       messages.push({
         role: "tool",
         tool_call_id: tc.id,
-        content: output.slice(0, 50000),
+        content: truncateHeadTail(output, 50_000),
       });
       if (toolCallCount > profile.budget.maxToolCalls || Date.now() - startedAt >= profile.budget.maxDurationMs) {
         return finish("failed", output.startsWith("Error:") ? output : "Error: Subagent execution budget exceeded");

@@ -1,6 +1,7 @@
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 
 const tokenHeader = "X-CrownForge-Desktop-Bootstrap";
@@ -31,12 +32,16 @@ function launchBackend({
   onFolderPickerRequest,
 }) {
   const token = randomBytes(32).toString("base64url");
+  const isLegacyWindows = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
   const env = {
     ...process.env,
     ELECTRON_RUN_AS_NODE: "1",
     CREWFORGE_DESKTOP: "1",
     CROWNFORGE_DESKTOP_RUNTIME: "electron",
     CROWNFORGE_DESKTOP_BOOTSTRAP_TOKEN: token,
+    ...(isLegacyWindows && process.env.CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL === undefined
+      ? { CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL: "1" }
+      : {}),
     NODE_ENV: process.env.NODE_ENV || "production",
     HOST: "127.0.0.1",
     PORT: "0",
