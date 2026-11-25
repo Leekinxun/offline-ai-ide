@@ -429,6 +429,7 @@ export async function compactMessages(options: {
   apiUrl: string;
   apiKey?: string;
   model: string;
+  providerId?: string;
   signal?: AbortSignal;
   contextAudit?: Omit<ContextAuditOptions, "purpose" | "agentId"> & { agentId?: string };
   onContextManifest?: (state: ContextManifestState) => Promise<void> | void;
@@ -460,6 +461,7 @@ export async function compactMessages(options: {
     apiUrl: options.apiUrl,
     apiKey: options.apiKey,
     model: options.model,
+    providerId: options.providerId,
     executionContract: options.executionContract,
     fallbacks: options.fallbacks,
     messages: [{ role: "user", content: prompt }],

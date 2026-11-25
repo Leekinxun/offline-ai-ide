@@ -4,6 +4,14 @@ import {
   type ChatCompletionOptions,
   type ChatCompletionStreamCallbacks,
 } from "./llm.js";
+import {
+  callOpenAIResponses,
+  readOpenAIResponsesResponse,
+} from "./llmResponses.js";
+import {
+  callAnthropicMessages,
+  readAnthropicMessagesResponse,
+} from "./llmAnthropic.js";
 import type { OpenAIResponse } from "./types.js";
 import type { CapabilitySupport } from "./modelCapabilities.js";
 
@@ -32,6 +40,22 @@ export const openAiCompatibleAdapter: ProviderAdapter = {
   readChatCompletion: readChatCompletionResponse,
 };
 adapters.set(openAiCompatibleAdapter.id, openAiCompatibleAdapter);
+
+export const openAiResponsesAdapter: ProviderAdapter = {
+  id: "openai-responses",
+  declaredSupports: { streaming: true, tool_calling: true, cancellation: true, usage_reporting: true },
+  createChatCompletion: callOpenAIResponses,
+  readChatCompletion: readOpenAIResponsesResponse,
+};
+adapters.set(openAiResponsesAdapter.id, openAiResponsesAdapter);
+
+export const anthropicMessagesAdapter: ProviderAdapter = {
+  id: "anthropic-messages",
+  declaredSupports: { streaming: true, tool_calling: true, cancellation: true, usage_reporting: true },
+  createChatCompletion: callAnthropicMessages,
+  readChatCompletion: readAnthropicMessagesResponse,
+};
+adapters.set(anthropicMessagesAdapter.id, anthropicMessagesAdapter);
 
 export function getProviderAdapter(id = openAiCompatibleAdapter.id): ProviderAdapter {
   const adapter = adapters.get(id);

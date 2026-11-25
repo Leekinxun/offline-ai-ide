@@ -1,4 +1,4 @@
-import { config, resolveModelEndpoint } from "../config.js";
+import { config, resolveEffectiveProviderId, resolveModelEndpoint } from "../config.js";
 import { processModelTurn } from "../agent/modelProcessor.js";
 import { bindConfiguredFallbacks, buildProviderExecutionContract } from "../agent/providerRouting.js";
 
@@ -26,6 +26,7 @@ export async function generateConversationTitle(
       apiUrl: modelEndpoint.apiUrl,
       apiKey: modelEndpoint.apiKey,
       model: modelEndpoint.modelName,
+      providerId: resolveEffectiveProviderId(modelEndpoint.apiProtocol),
       executionContract,
       fallbacks: bindConfiguredFallbacks(config.modelFallbacks, executionContract, 24),
       systemPrompt: "Generate a concise title for a coding assistant conversation. Return only the title, with no quotes, no markdown, and no explanation.",

@@ -22,16 +22,35 @@ export interface LlmInputSettings {
   supportsPdfInput?: boolean;
 }
 
+export const LLM_API_PROTOCOLS = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+] as const;
+
+export type LlmApiProtocol = (typeof LLM_API_PROTOCOLS)[number];
+
+export function resolveEffectiveProviderId(
+  apiProtocol?: LlmApiProtocol,
+  profileProviderId?: string
+): string {
+  if (apiProtocol === "openai-responses") return "openai-responses";
+  if (apiProtocol === "anthropic-messages") return "anthropic-messages";
+  return profileProviderId || "openai-compatible";
+}
+
 export interface LlmModelSettings extends LlmSamplingSettings, LlmInputSettings {
   modelName: string;
   apiUrl: string;
   apiKey: string;
+  apiProtocol?: LlmApiProtocol;
   maxTokens?: number;
 }
 
 interface LlmRuntimeSettings extends LlmSamplingSettings, LlmInputSettings {
   vllmApiUrl: string;
   vllmApiKey: string;
+  apiProtocol?: LlmApiProtocol;
   modelName: string;
   models: LlmModelSettings[];
   maxTokens: number;
@@ -176,6 +195,21 @@ function validateLlmInputSettings(raw: Record<string, unknown>): LlmInputSetting
   return result;
 }
 
+function validateLlmApiProtocol(value: unknown): LlmApiProtocol {
+  if (value === undefined || value === null || value === "") return "openai-completions";
+  if (typeof value === "string" && (LLM_API_PROTOCOLS as readonly string[]).includes(value)) {
+    return value as LlmApiProtocol;
+  }
+  throw new LlmSettingsValidationError(
+    `apiProtocol must be one of: ${LLM_API_PROTOCOLS.join(", ")}`
+  );
+}
+
+function loadLlmApiProtocol(value: unknown): LlmApiProtocol {
+  try { return validateLlmApiProtocol(value); }
+  catch { return "openai-completions"; }
+}
+
 function loadLlmSamplingNumber(value: unknown, field: SamplingField): number | undefined {
   try { return validateLlmSamplingNumber(value, field); }
   catch { return undefined; }
@@ -201,6 +235,7 @@ function validateAdditionalLlmModels(value: unknown, defaultModelName: string): 
     }
     return {
       modelName, apiUrl: validateLlmApiUrl(raw.apiUrl), apiKey: raw.apiKey,
+      ...(raw.apiProtocol !== undefined ? { apiProtocol: validateLlmApiProtocol(raw.apiProtocol) } : {}),
       ...validateLlmSamplingFields(raw),
       ...validateLlmInputSettings(raw),
       ...(raw.maxTokens !== undefined ? { maxTokens: validateLlmMaxTokens(raw.maxTokens) } : {}),
@@ -539,6 +574,7 @@ export const config = {
     typeof persistedLlmSettings.vllmApiKey === "string"
       ? persistedLlmSettings.vllmApiKey
       : process.env.VLLM_API_KEY || process.env.AGENT_API_KEY || "",
+  apiProtocol: loadLlmApiProtocol(persistedLlmSettings.apiProtocol ?? process.env.LLM_API_PROTOCOL),
   modelName: initialModelName,
   models: loadAdditionalLlmModels(persistedLlmSettings.models, initialModelName),
   supportsImageInput: persistedLlmSettings.supportsImageInput === true,
@@ -688,8 +724,9 @@ export function getLlmSettings(): LlmRuntimeSettings {
   return {
     vllmApiUrl: config.vllmApiUrl,
     vllmApiKey: config.vllmApiKey,
+    apiProtocol: config.apiProtocol,
     modelName: config.modelName,
-    models: config.models.map((model) => ({ ...model })),
+    models: config.models.map((model) => ({ ...model, apiProtocol: model.apiProtocol || "openai-completions" })),
     supportsImageInput: config.supportsImageInput,
     supportsPdfInput: config.supportsPdfInput,
     maxTokens: config.agentMaxTokens,
@@ -704,11 +741,14 @@ export function getLlmSettings(): LlmRuntimeSettings {
 
 export function resolveModelEndpoint(modelName: string): LlmModelSettings {
   const configured = config.models.find((model) => model.modelName === modelName);
-  return configured ? { ...configured } : {
-    modelName,
-    apiUrl: config.vllmApiUrl,
-    apiKey: config.vllmApiKey,
-  };
+  return configured
+    ? { ...configured, apiProtocol: configured.apiProtocol || "openai-completions" }
+    : {
+        modelName,
+        apiUrl: config.vllmApiUrl,
+        apiKey: config.vllmApiKey,
+        apiProtocol: config.apiProtocol,
+      };
 }
 
 export function resolveModelSampling(modelName: string): ResolvedModelSampling {
@@ -808,6 +848,7 @@ export function updateLlmSettings(next: Omit<LlmRuntimeSettings, "models" | Samp
 } & Partial<Record<SamplingField, number | null>>): LlmRuntimeSettings {
   const modelName = validateLlmModelName(next.modelName);
   const vllmApiUrl = validateLlmApiUrl(next.vllmApiUrl);
+  const apiProtocol = next.apiProtocol === undefined ? config.apiProtocol : validateLlmApiProtocol(next.apiProtocol);
   const models = validateAdditionalLlmModels(next.models === undefined ? config.models : next.models, modelName);
   const maxTokens = validateLlmMaxTokens(next.maxTokens);
   const inputSettings = validateLlmInputSettings(next as unknown as Record<string, unknown>);
@@ -819,6 +860,7 @@ export function updateLlmSettings(next: Omit<LlmRuntimeSettings, "models" | Samp
   }
   config.vllmApiUrl = vllmApiUrl;
   config.vllmApiKey = next.vllmApiKey;
+  config.apiProtocol = apiProtocol;
   config.modelName = modelName;
   config.models = models;
   config.supportsImageInput = inputSettings.supportsImageInput ?? config.supportsImageInput;

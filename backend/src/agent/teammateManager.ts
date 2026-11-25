@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
-import { config, resolveModelEndpoint, resolveModelSampling } from "../config.js";
+import { config, resolveEffectiveProviderId, resolveModelEndpoint, resolveModelSampling } from "../config.js";
 import { DEFAULT_TEAMMATE_CAPABILITIES, TeamConfig, TeamMember, OpenAIMessage, OpenAIToolCall, OpenAIToolDef } from "./types.js";
 import { MessageBus } from "./messageBus.js";
 import { TaskManager } from "./taskManager.js";
@@ -539,7 +539,7 @@ export class TeammateManager {
           apiUrl: modelEndpoint.apiUrl,
           apiKey: modelEndpoint.apiKey,
           model,
-          providerId: profile.providerId,
+          providerId: resolveEffectiveProviderId(modelEndpoint.apiProtocol, profile.providerId),
           systemPrompt: sysPrompt,
           messages,
           tools: TEAMMATE_TOOLS,

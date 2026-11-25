@@ -1,4 +1,4 @@
-import { config, resolveModelEndpoint, resolveModelSampling } from "../config.js";
+import { config, resolveEffectiveProviderId, resolveModelEndpoint, resolveModelSampling } from "../config.js";
 import { OpenAIMessage, OpenAIToolCall, OpenAIToolDef, ToolContext } from "./types.js";
 import {
   createPermissionAuthorizer,
@@ -122,9 +122,10 @@ export async function runSubagent(
     ...resolvedProfile.budget,
     maxOutputTokens: Math.min(resolvedProfile.budget.maxOutputTokens, modelSampling.maxTokens),
   } };
+  const resolvedConfiguredEndpoint = resolveModelEndpoint(effectiveModel);
   const modelEndpoint = effectiveModel === modelName
-    ? { apiUrl: vllmApiUrl, apiKey: vllmApiKey }
-    : resolveModelEndpoint(effectiveModel);
+    ? { apiUrl: vllmApiUrl, apiKey: vllmApiKey, apiProtocol: resolvedConfiguredEndpoint.apiProtocol }
+    : resolvedConfiguredEndpoint;
   const tools = (runtime?.tools || getAllTools({ mode: "code" })).filter((tool) =>
     subagentAllowsTool(role, tool.function.name) && agentProfileAllowsTool(profile, tool.function.name)
   );
@@ -352,7 +353,7 @@ export async function runSubagent(
         apiUrl: modelEndpoint.apiUrl,
         apiKey: modelEndpoint.apiKey,
         model: effectiveModel,
-        providerId: profile.providerId,
+        providerId: resolveEffectiveProviderId(modelEndpoint.apiProtocol, profile.providerId),
         messages,
         tools,
         executionContract,

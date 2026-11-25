@@ -492,6 +492,7 @@ adminRouter.put("/llm", (req, res) => {
       maxTokens: requestedMaxTokens,
       maxAgentIterations,
       systemPrompt,
+      ...(req.body.apiProtocol !== undefined ? { apiProtocol: req.body.apiProtocol } : {}),
       ...(req.body.models !== undefined ? { models: req.body.models } : {}),
       ...(req.body.supportsImageInput !== undefined ? { supportsImageInput: req.body.supportsImageInput } : {}),
       ...(req.body.supportsPdfInput !== undefined ? { supportsPdfInput: req.body.supportsPdfInput } : {}),

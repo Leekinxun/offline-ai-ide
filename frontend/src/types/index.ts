@@ -811,14 +811,21 @@ export interface AdminRegistrationRequest {
   requestedAt: number;
 }
 
+export type LlmApiProtocol =
+  | "openai-completions"
+  | "openai-responses"
+  | "anthropic-messages";
+
 export interface LlmSettings {
   vllmApiUrl: string;
   vllmApiKey: string;
+  apiProtocol?: LlmApiProtocol;
   modelName: string;
   models: Array<{
     modelName: string;
     apiUrl: string;
     apiKey: string;
+    apiProtocol?: LlmApiProtocol;
     temperature?: number;
     topP?: number;
     frequencyPenalty?: number;

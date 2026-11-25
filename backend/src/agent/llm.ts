@@ -15,7 +15,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 90_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 const IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 
-function resolvePositiveTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
+export function resolvePositiveTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
   if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
   if (envValue) {
     const parsed = Number(envValue);
@@ -23,10 +23,17 @@ function resolvePositiveTimeoutMs(explicit: number | undefined, envValue: string
   }
   return fallback;
 }
-type ProviderContentPart =
+export type ProviderContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } }
   | { type: "file"; file: { filename: string; file_data: string } };
+
+export interface MaterializedMessage {
+  role: OpenAIMessage["role"];
+  content: string | null | ProviderContentPart[];
+  tool_calls?: OpenAIToolCall[];
+  tool_call_id?: string;
+}
 
 export interface ChatCompletionOptions {
   apiUrl: string;
@@ -74,10 +81,10 @@ function assertAttachmentRequestLimits(messages: OpenAIMessage[]): void {
   }
 }
 
-function materializeMessages(options: ChatCompletionOptions): unknown[] {
+export function materializeMessages(options: ChatCompletionOptions): MaterializedMessage[] {
   assertAttachmentRequestLimits(options.messages);
-  return options.messages.map((message) => {
-    if (!Array.isArray(message.content)) return message;
+  return options.messages.map((message): MaterializedMessage => {
+    if (!Array.isArray(message.content)) return message as MaterializedMessage;
     if (message.role !== "user") throw new ChatAttachmentError("Only user messages can contain attachment references");
     const parts = message.content.flatMap((part): ProviderContentPart[] => {
       if (part?.type === "text") {
@@ -157,10 +164,11 @@ function buildRequestBody(options: ChatCompletionOptions): Record<string, unknow
   return body;
 }
 
-export async function callChatCompletion(
-  options: ChatCompletionOptions
+export async function fetchWithRequestTimeout(
+  url: string,
+  init: Omit<RequestInit, "signal">,
+  options: { requestTimeoutMs?: number; signal?: AbortSignal }
 ): Promise<Response> {
-  const headers = buildHeaders(options.apiKey);
   const timeoutMs = resolvePositiveTimeoutMs(
     options.requestTimeoutMs,
     process.env.LLM_REQUEST_TIMEOUT_MS,
@@ -178,10 +186,8 @@ export async function callChatCompletion(
     controller.abort(new Error(`Provider request timed out after ${timeoutMs}ms`));
   }, timeoutMs);
   try {
-    return await fetch(`${options.apiUrl}/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(buildRequestBody(options)),
+    return await fetch(url, {
+      ...init,
       signal: controller.signal,
     });
   } catch (error) {
@@ -200,6 +206,21 @@ export async function callChatCompletion(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function callChatCompletion(
+  options: ChatCompletionOptions
+): Promise<Response> {
+  const headers = buildHeaders(options.apiKey);
+  return fetchWithRequestTimeout(
+    `${options.apiUrl}/chat/completions`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(buildRequestBody(options)),
+    },
+    { requestTimeoutMs: options.requestTimeoutMs, signal: options.signal }
+  );
 }
 
 export interface ChatCompletionStreamCallbacks {
@@ -339,11 +360,31 @@ export async function readChatCompletionResponse(
   };
 }
 
-async function* readSseData(
+export interface SseEventFrame {
+  event?: string;
+  data: string;
+}
+
+function parseSseFrame(rawEvent: string): SseEventFrame | null {
+  let eventName: string | undefined;
+  const dataLines: string[] = [];
+  for (const line of rawEvent.split("\n")) {
+    if (line.startsWith("event:")) {
+      const value = line.slice(6).trim();
+      if (value) eventName = value;
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trimStart());
+    }
+  }
+  const data = dataLines.join("\n");
+  return data ? { ...(eventName ? { event: eventName } : {}), data } : null;
+}
+
+export async function* readSseEvents(
   body: ReadableStream<Uint8Array>,
   signal?: AbortSignal,
   idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS
-): AsyncGenerator<string> {
+): AsyncGenerator<SseEventFrame> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -397,29 +438,30 @@ async function* readSseData(
 
       let boundary = buffer.indexOf("\n\n");
       while (boundary >= 0) {
-        const event = buffer.slice(0, boundary);
+        const frame = parseSseFrame(buffer.slice(0, boundary));
         buffer = buffer.slice(boundary + 2);
-        const data = event
-          .split("\n")
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trimStart())
-          .join("\n");
-        if (data) yield data;
+        if (frame) yield frame;
         boundary = buffer.indexOf("\n\n");
       }
     }
 
     buffer += decoder.decode();
-    const data = buffer
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    if (data) yield data;
+    const trailing = parseSseFrame(buffer);
+    if (trailing) yield trailing;
     signal?.throwIfAborted();
   } finally {
     signal?.removeEventListener("abort", cancel);
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
+  }
+}
+
+async function* readSseData(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS
+): AsyncGenerator<string> {
+  for await (const frame of readSseEvents(body, signal, idleTimeoutMs)) {
+    yield frame.data;
   }
 }

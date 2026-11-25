@@ -98,7 +98,12 @@ export async function probeModelHealth(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 3500);
   const headers: Record<string, string> = {};
-  if (endpoint.apiKey) headers.Authorization = `Bearer ${endpoint.apiKey}`;
+  if (endpoint.apiProtocol === "anthropic-messages") {
+    headers["anthropic-version"] = "2023-06-01";
+    if (endpoint.apiKey) headers["x-api-key"] = endpoint.apiKey;
+  } else if (endpoint.apiKey) {
+    headers.Authorization = `Bearer ${endpoint.apiKey}`;
+  }
   try {
     const response = await fetchImpl(probeUrl, {
       method: "GET",

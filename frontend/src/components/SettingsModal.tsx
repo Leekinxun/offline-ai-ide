@@ -31,6 +31,7 @@ import {
   AdminSettings,
   AgentProfileOverrides,
   AdminUser,
+  LlmApiProtocol,
   LlmSettings,
   McpServerPreview,
   McpSettings,
@@ -120,6 +121,7 @@ interface LlmEndpointForm {
   id: number;
   apiUrl: string;
   apiKey: string;
+  apiProtocol: LlmApiProtocol;
   models: LlmModelForm[];
 }
 
@@ -148,11 +150,22 @@ function createLlmModel(model?: {
   };
 }
 
-function createLlmEndpoint(apiUrl = "", apiKey = "", model = createLlmModel()): LlmEndpointForm {
-  return { id: ++nextLlmFormId, apiUrl, apiKey, models: [model] };
+function normalizeLlmApiProtocol(value?: LlmApiProtocol): LlmApiProtocol {
+  if (value === "openai-responses" || value === "anthropic-messages") return value;
+  return "openai-completions";
+}
+
+function createLlmEndpoint(
+  apiUrl = "",
+  apiKey = "",
+  model = createLlmModel(),
+  apiProtocol: LlmApiProtocol = "openai-completions"
+): LlmEndpointForm {
+  return { id: ++nextLlmFormId, apiUrl, apiKey, apiProtocol: normalizeLlmApiProtocol(apiProtocol), models: [model] };
 }
 
 function llmSettingsToForm(settings: LlmSettings): LlmFormState {
+  const defaultProtocol = normalizeLlmApiProtocol(settings.apiProtocol);
   const endpoints = [createLlmEndpoint(settings.vllmApiUrl, settings.vllmApiKey, createLlmModel({
     modelName: settings.modelName,
     temperature: settings.temperature,
@@ -162,12 +175,15 @@ function llmSettingsToForm(settings: LlmSettings): LlmFormState {
     maxTokens: settings.maxTokens,
     supportsImageInput: settings.supportsImageInput,
     supportsPdfInput: settings.supportsPdfInput,
-  }))];
+  }), defaultProtocol)];
   for (const model of Array.isArray(settings.models) ? settings.models : []) {
-    // Credentials, including an empty key, define one endpoint group.
-    let endpoint = endpoints.find((item) => item.apiUrl === model.apiUrl && item.apiKey === model.apiKey);
+    const modelProtocol = normalizeLlmApiProtocol(model.apiProtocol);
+    // Credentials and protocol define one endpoint group.
+    let endpoint = endpoints.find(
+      (item) => item.apiUrl === model.apiUrl && item.apiKey === model.apiKey && item.apiProtocol === modelProtocol
+    );
     if (!endpoint) {
-      endpoint = createLlmEndpoint(model.apiUrl, model.apiKey, createLlmModel(model));
+      endpoint = createLlmEndpoint(model.apiUrl, model.apiKey, createLlmModel(model), modelProtocol);
       endpoints.push(endpoint);
     } else {
       endpoint.models.push(createLlmModel(model));
@@ -665,7 +681,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const updateLlmEndpoint = (endpointId: number, field: "apiUrl" | "apiKey", value: string) => {
+  const updateLlmEndpoint = (endpointId: number, field: "apiUrl" | "apiKey" | "apiProtocol", value: string) => {
     setLlmForm((prev) => ({
       ...prev,
       endpoints: prev.endpoints.map((endpoint) =>
@@ -774,6 +790,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const payload: LlmSettings = {
       vllmApiUrl: defaultEndpoint.apiUrl.trim(),
       vllmApiKey: defaultEndpoint.apiKey,
+      apiProtocol: defaultEndpoint.apiProtocol,
       modelName: defaultModel.modelName.trim(),
       temperature: defaultValues.temperature ?? null,
       topP: defaultValues.topP ?? null,
@@ -788,6 +805,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           modelName: model.modelName.trim(),
           apiUrl: endpoint.apiUrl.trim(),
           apiKey: endpoint.apiKey,
+          apiProtocol: endpoint.apiProtocol,
           supportsImageInput: model.supportsImageInput,
           supportsPdfInput: model.supportsPdfInput,
           ...values.get(model.id),
@@ -1027,6 +1045,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const capabilitiesMatchSavedDefault = Boolean(settings && formDefaultEndpoint
     && formDefaultEndpoint.apiUrl.trim() === settings.llm.vllmApiUrl
     && formDefaultEndpoint.apiKey === settings.llm.vllmApiKey
+    && formDefaultEndpoint.apiProtocol === normalizeLlmApiProtocol(settings.llm.apiProtocol)
     && formDefaultEndpoint.models[0]?.modelName.trim() === settings.llm.modelName);
   const displayedModelCapabilities = capabilitiesMatchSavedDefault ? modelCapabilities : null;
 
@@ -1951,12 +1970,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <div className="settings-form-row">
                           <label className="settings-field">
+                            <span>{t("settings.apiProtocol")}</span>
+                            <select
+                              className="settings-input"
+                              value={endpoint.apiProtocol}
+                              onChange={(e) => updateLlmEndpoint(endpoint.id, "apiProtocol", e.target.value)}
+                            >
+                              <option value="openai-completions">{t("settings.apiProtocol.openaiCompletions")}</option>
+                              <option value="openai-responses">{t("settings.apiProtocol.openaiResponses")}</option>
+                              <option value="anthropic-messages">{t("settings.apiProtocol.anthropicMessages")}</option>
+                            </select>
+                          </label>
+                          <label className="settings-field">
                             <span>{t("settings.apiUrl")}</span>
                             <input
                               className="settings-input"
                               value={endpoint.apiUrl}
                               onChange={(e) => updateLlmEndpoint(endpoint.id, "apiUrl", e.target.value)}
-                              placeholder="https://api.example.com/v1"
+                              placeholder={
+                                endpoint.apiProtocol === "anthropic-messages"
+                                  ? "https://api.anthropic.com/v1"
+                                  : "https://api.openai.com/v1"
+                              }
                               required
                             />
                           </label>

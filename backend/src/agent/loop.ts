@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import { config, resolveModelEndpoint, resolveModelInputCapabilities, resolveModelSampling } from "../config.js";
+import { config, resolveEffectiveProviderId, resolveModelEndpoint, resolveModelInputCapabilities, resolveModelSampling } from "../config.js";
 import {
   OpenAIMessage,
   type OpenAIInputPart,
@@ -769,6 +769,7 @@ export async function runAgentLoop(
         workspaceDir: session.workspaceDir, messages, transcriptPath,
         maxEstimatedTokensAfter: target, protectedUserMessages: protectedUserInstructions(),
         apiUrl: modelEndpoint.apiUrl, apiKey: modelEndpoint.apiKey, model: modelName,
+        providerId: resolveEffectiveProviderId(modelEndpoint.apiProtocol, agentProfile.providerId),
         executionContract: compactionContract,
         fallbacks: bindConfiguredFallbacks(config.modelFallbacks, compactionContract, 2000), signal: runSignal,
         contextAudit: {
@@ -1023,7 +1024,7 @@ export async function runAgentLoop(
           apiUrl: modelEndpoint.apiUrl,
           apiKey: modelEndpoint.apiKey,
           model: modelName,
-          providerId: agentProfile.providerId,
+          providerId: resolveEffectiveProviderId(modelEndpoint.apiProtocol, agentProfile.providerId),
           systemPrompt,
           messages: preparedContext.providerMessages,
           tools: availableTools,
