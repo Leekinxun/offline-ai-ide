@@ -1,7 +1,10 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
 const { test } = require("node:test");
-const { checkHealth, tokenHeader } = require("./backend.cjs");
+const { checkHealth, launchBackend, tokenHeader } = require("./backend.cjs");
 
 test("tokenHeader matches CrownForge bootstrap header contract", () => {
   assert.equal(tokenHeader, "X-CrownForge-Desktop-Bootstrap");
@@ -34,4 +37,28 @@ test("checkHealth rejects non-200 responses", async (t) => {
 
   const origin = `http://127.0.0.1:${server.address().port}`;
   await assert.rejects(() => checkHealth(origin), /健康检查失败/);
+});
+
+test("launchBackend includes stderr summary and forwards logs on early exit", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "crownforge-backend-test-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const scriptPath = path.join(tempDir, "fail-bootstrap.cjs");
+  fs.writeFileSync(scriptPath, 'console.error("BOOM_WIN7_DIAGNOSTIC"); process.exit(2);\n', "utf8");
+
+  const logs = [];
+  const handle = launchBackend({
+    bootstrapPath: scriptPath,
+    dataDir: tempDir,
+    workspaceDir: tempDir,
+    usersPath: path.join(tempDir, "users.json"),
+    appSettingsPath: path.join(tempDir, "app-settings.json"),
+    pluginsDir: tempDir,
+    staticDir: tempDir,
+    onLog: (line) => logs.push(line),
+    startupTimeoutMs: 5000,
+  });
+
+  await assert.rejects(handle.ready, /BOOM_WIN7_DIAGNOSTIC/);
+  await handle.exited;
+  assert.ok(logs.some((line) => line.includes("BOOM_WIN7_DIAGNOSTIC")));
 });

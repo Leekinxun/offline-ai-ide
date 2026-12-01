@@ -35,6 +35,16 @@ if (target === 'chrome108') {
   );
 }
 
+const forbiddenShadowStylePatterns = [
+  { name: 'embedded Shadow CSS color-mix() (Chrome 111+)', re: /\bcolor-mix\s*\(/ },
+  { name: 'embedded Shadow CSS light-dark() (Chrome 123+)', re: /\blight-dark\s*\((?!\)|\$\{)/ },
+  { name: 'embedded Shadow CSS rgb(from ...) (Chrome 119+)', re: /\brgb\s*\(\s*from\b/ },
+  { name: 'embedded Shadow CSS native nesting & (Chrome 112+)', re: /&(?:\[data-|:(?:hover|focus-visible|before|after)\b|\s+\[data-)/ },
+  ...(target === 'chrome108'
+    ? [{ name: 'embedded Shadow CSS lh length unit (Chrome 109+)', re: /(?:\d|\.)\d*lh\b/i }]
+    : []),
+];
+
 const violations = [];
 for (const entry of fs.readdirSync(assetsDir)) {
   const fullPath = path.join(assetsDir, entry);
@@ -43,6 +53,13 @@ for (const entry of fs.readdirSync(assetsDir)) {
     for (const pat of forbiddenJsPatterns) {
       if (pat.re.test(content)) {
         violations.push(`${entry}: ${pat.name}`);
+      }
+    }
+    if (entry.startsWith('trees-vendor-') || entry.startsWith('diffs-vendor-')) {
+      for (const pat of forbiddenShadowStylePatterns) {
+        if (pat.re.test(content)) {
+          violations.push(`${entry}: ${pat.name}`);
+        }
       }
     }
   } else if (entry.endsWith('.css')) {

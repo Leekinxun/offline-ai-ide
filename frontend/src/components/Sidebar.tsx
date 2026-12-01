@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import "./Sidebar.css";
 import "./ContextMenu.css";
 import { FileNode, TeamDetails } from "../types";
@@ -254,6 +254,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     y: number;
     node: FileNode | null;
   } | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const [contextMenuPos, setContextMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [folderBrowser, setFolderBrowser] = useState<{
     currentPath: string;
     rootPath: string;
@@ -334,9 +336,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   useEffect(() => {
     const handleClick = () => setContextMenu(null);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setContextMenu(null);
+    };
     document.addEventListener("click", handleClick);
-    return () => document.removeEventListener("click", handleClick);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("click", handleClick);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setContextMenuPos(null);
+      return;
+    }
+    const margin = 8;
+    const menuEl = contextMenuRef.current;
+    const width = menuEl?.offsetWidth ?? 180;
+    const height = menuEl?.offsetHeight ?? 240;
+    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - height - margin);
+    setContextMenuPos({
+      left: Math.min(Math.max(margin, contextMenu.x), maxLeft),
+      top: Math.min(Math.max(margin, contextMenu.y), maxTop),
+    });
+  }, [contextMenu]);
 
   useEffect(() => {
     setSelectedPaths([]);
@@ -1375,6 +1401,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onToggleSelect={handleToggleSelection}
             onDownload={handleDownload}
             onContextMenu={handleContextMenu}
+            onRootContextMenu={(pos) => {
+              setContextMenu({ x: pos.clientX, y: pos.clientY, node: null });
+            }}
             onDropFiles={handleDroppedFiles}
             onMoveEntry={(sourcePath, targetDirectory) => {
               void handleMoveEntry(sourcePath, targetDirectory);
@@ -1407,8 +1436,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Context Menu */}
       {contextMenu && (
         <div
+          ref={contextMenuRef}
           className="context-menu"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          style={{
+            left: contextMenuPos?.left ?? contextMenu.x,
+            top: contextMenuPos?.top ?? contextMenu.y,
+          }}
         >
           {contextMenu.node ? (
             <>

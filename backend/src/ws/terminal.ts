@@ -1,5 +1,6 @@
 import fs from "fs";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { spawn, spawnSync } from "child_process";
@@ -109,16 +110,29 @@ function workspaceRoot(workspaceDir: string): string {
   return root;
 }
 
-// Try to load node-pty; it may fail on some platforms (e.g. macOS + Node 22)
-let pty: typeof import("node-pty") | null = null;
-try {
-  pty = await import("node-pty");
-} catch {
-  console.warn("node-pty unavailable, will use child_process fallback for terminal");
+// Lazily load node-pty on first terminal launch so native addon loading never
+// slows down or interferes with desktop/Win7 backend startup.
+const requireFromModule = createRequire(import.meta.url);
+let ptyOverride: typeof import("node-pty") | null | undefined;
+let lazyPtyLoaded = false;
+let lazyPty: typeof import("node-pty") | null = null;
+
+function resolveNodePty(): typeof import("node-pty") | null {
+  if (ptyOverride !== undefined) return ptyOverride;
+  if (!lazyPtyLoaded) {
+    lazyPtyLoaded = true;
+    try {
+      lazyPty = requireFromModule("node-pty") as typeof import("node-pty");
+    } catch {
+      console.warn("node-pty unavailable, will use child_process fallback for terminal");
+      lazyPty = null;
+    }
+  }
+  return lazyPty;
 }
-const loadedPty = pty;
+
 /** Test seam for the optional native binding; no HTTP caller can replace it. */
-export function setTerminalPtyForTests(value?: typeof pty): void { pty = value === undefined ? loadedPty : value; }
+export function setTerminalPtyForTests(value?: typeof import("node-pty") | null): void { ptyOverride = value; }
 
 export function terminalShell(platform: NodeJS.Platform = process.platform): { executable: string; ptyArgs: string[]; fallbackArgs: string[] } {
   if (platform === "win32") {
@@ -132,6 +146,7 @@ export function terminalShell(platform: NodeJS.Platform = process.platform): { e
 }
 
 function launchPty(workspaceDir: string): TerminalProcess {
+  const pty = resolveNodePty();
   if (!pty) throw new Error("PTY unavailable");
   const command = terminalShell();
   const shell = pty.spawn(command.executable, command.ptyArgs, { name: "xterm-256color", cols: 80, rows: 24, cwd: workspaceDir, env: terminalEnvironment() });

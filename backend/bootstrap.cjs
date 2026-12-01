@@ -4,10 +4,16 @@ function fail(error) {
   const code = error && ["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND", "ERR_DLOPEN_FAILED", "ERR_INVALID_PACKAGE_CONFIG", "ERR_UNKNOWN_FILE_EXTENSION", "EACCES"].includes(error.code)
     ? error.code
     : "STARTUP_FAILED";
-  console.error(`CrewForge backend failed to load (${code})`);
+  const detail = error && (error.stack || error.message) ? String(error.stack || error.message) : String(error || "");
+  console.error(`CrewForge backend failed to load (${code}): ${detail}`);
   if (typeof process.send === "function") {
     try {
-      process.send({ type: "error", phase: "bootstrap", code }, () => process.exit(1));
+      process.send({
+        type: "error",
+        phase: "bootstrap",
+        code,
+        message: error && error.message ? String(error.message).slice(0, 300) : undefined,
+      }, () => process.exit(1));
       return;
     } catch { /* The host already disconnected. */ }
   }

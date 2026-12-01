@@ -1,13 +1,27 @@
 const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell, webContents } = require("electron");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { launchBackend, tokenHeader } = require("./backend.cjs");
 const { createPreferencesStore } = require("./preferences.cjs");
 const { isTrustedUiUrl, isTrustedSender, externalUrl, createApplicationMenu } = require("./bridge-policy.cjs");
 
+const isLegacyWindows = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
+
 if (process.platform === "win32") {
   app.disableHardwareAcceleration();
+  if (isLegacyWindows && app.commandLine && typeof app.commandLine.appendSwitch === "function") {
+    // Windows 7/8 machines frequently have older GPU drivers, RDP adapters, or
+    // security hooks that crash Chromium's GPU/compositor processes on startup.
+    app.commandLine.appendSwitch("disable-gpu");
+    app.commandLine.appendSwitch("disable-gpu-compositing");
+    app.commandLine.appendSwitch("disable-gpu-sandbox");
+    app.commandLine.appendSwitch("disable-features", "CalculateNativeWinOcclusion");
+    if (process.env.CROWNFORGE_NO_SANDBOX === "1") {
+      app.commandLine.appendSwitch("no-sandbox");
+    }
+  }
 }
 
 app.setName(app.isPackaged ? "CrownForge" : "CrownForge Dev");
@@ -17,6 +31,52 @@ if (process.env.CREWFORGE_DESKTOP_DATA_DIR) {
   const userData = path.resolve(process.env.CREWFORGE_DESKTOP_DATA_DIR);
   fs.mkdirSync(userData, { recursive: true });
   app.setPath("userData", userData);
+}
+
+function resolveStartupLogPath() {
+  try {
+    if (typeof app.getPath !== "function") return null;
+    const dataDir = app.getPath("userData");
+    if (!dataDir) return null;
+    return path.join(dataDir, "logs", "startup.log");
+  } catch {
+    return null;
+  }
+}
+
+function appendStartupLog(message) {
+  const logPath = resolveStartupLogPath();
+  if (!logPath) return;
+  try {
+    const dir = path.dirname(logPath);
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      const stat = fs.statSync(logPath);
+      if (stat.size > 1024 * 1024) {
+        const previous = `${logPath}.1`;
+        try { fs.unlinkSync(previous); } catch {}
+        fs.renameSync(logPath, previous);
+      }
+    } catch {}
+    const timestamp = new Date().toISOString();
+    fs.appendFileSync(logPath, `[${timestamp}] ${String(message)}\n`, "utf8");
+  } catch {
+    // Logging must never prevent startup.
+  }
+}
+
+function formatErrorWithLog(detail) {
+  const logPath = resolveStartupLogPath();
+  return logPath ? `${detail}\n\n诊断日志：${logPath}` : detail;
+}
+
+if (typeof process.on === "function") {
+  process.on("uncaughtException", (error) => {
+    appendStartupLog(`[main:uncaughtException] ${error && (error.stack || error.message) ? (error.stack || error.message) : String(error)}`);
+  });
+  process.on("unhandledRejection", (reason) => {
+    appendStartupLog(`[main:unhandledRejection] ${reason && (reason.stack || reason.message) ? (reason.stack || reason.message) : String(reason)}`);
+  });
 }
 
 const isPrimaryInstance = app.requestSingleInstanceLock();
@@ -142,6 +202,7 @@ async function startBackend(data) {
     pluginsDir: data.pluginsDir,
     staticDir,
     onFolderPickerRequest: handleFolderPickerRequest,
+    onLog: appendStartupLog,
   });
 
   desktopBootstrapToken = activeBackend.token;
@@ -283,6 +344,10 @@ async function showInitialPassword(password) {
 
 async function runWorkbench() {
   try {
+    const versions = process.versions || {};
+    appendStartupLog(
+      `[main:start] platform=${process.platform} arch=${process.arch} release=${os.release()} legacyWindows=${isLegacyWindows} electron=${versions.electron || "unknown"} chrome=${versions.chrome || "unknown"} node=${versions.node || "unknown"}`,
+    );
     const data = ensureDesktopData();
     backendUrl = await startBackend(data);
     installBootstrapRequestHeaders();
@@ -303,6 +368,18 @@ async function runWorkbench() {
 
     guardWindow(mainWindow);
 
+    mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
+      appendStartupLog(`[renderer:did-fail-load] code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+    });
+    mainWindow.webContents.on("render-process-gone", (_event, details) => {
+      const reason = details && details.reason ? details.reason : "unknown";
+      const exitCode = details && details.exitCode !== undefined ? details.exitCode : "unknown";
+      appendStartupLog(`[renderer:gone] reason=${reason} exitCode=${exitCode}`);
+      if (!quitting && reason !== "clean-exit") {
+        dialog.showErrorBox("CrownForge 页面进程异常退出", formatErrorWithLog(`渲染进程异常退出（${reason}, 代码 ${exitCode}）。`));
+      }
+    });
+
     await mainWindow.loadURL(backendUrl);
     mainWindow.show();
     mainWindow.focus();
@@ -317,16 +394,26 @@ async function runWorkbench() {
     });
 
     activeBackend.exited.then((reason) => {
+      appendStartupLog(`[main:backend-exited] quitting=${quitting} reason=${reason}`);
       if (!quitting) {
-        dialog.showErrorBox("CrownForge", `本地服务已停止（${reason}），请重新启动应用。`);
+        dialog.showErrorBox("CrownForge", formatErrorWithLog(`本地服务已停止（${reason}），请重新启动应用。`));
         app.quit();
       }
     });
   } catch (error) {
-    dialog.showErrorBox("CrownForge 启动失败", error.message || String(error));
+    const message = error && error.message ? error.message : String(error);
+    appendStartupLog(`[main:startup-failed] ${error && error.stack ? error.stack : message}`);
+    dialog.showErrorBox("CrownForge 启动失败", formatErrorWithLog(message));
     app.quit();
   }
 }
+
+app.on("child-process-gone", (_event, details) => {
+  const type = details && details.type ? details.type : "unknown";
+  const reason = details && details.reason ? details.reason : "unknown";
+  const exitCode = details && details.exitCode !== undefined ? details.exitCode : "unknown";
+  appendStartupLog(`[electron:child-process-gone] type=${type} reason=${reason} exitCode=${exitCode}`);
+});
 
 app.on("second-instance", () => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -354,7 +441,9 @@ app.on("before-quit", (event) => {
 
 if (isPrimaryInstance) {
   app.whenReady().then(runWorkbench).catch((error) => {
-    dialog.showErrorBox("CrownForge 启动失败", error.message || String(error));
+    const message = error && error.message ? error.message : String(error);
+    appendStartupLog(`[main:whenReady-failed] ${error && error.stack ? error.stack : message}`);
+    dialog.showErrorBox("CrownForge 启动失败", formatErrorWithLog(message));
     app.quit();
   });
 }

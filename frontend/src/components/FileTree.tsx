@@ -18,6 +18,7 @@ interface FileTreeProps {
   onToggleSelect: (path: string, selected: boolean) => void;
   onDownload: (path: string, type: FileNode["type"]) => void;
   onContextMenu: (position: { clientX: number; clientY: number }, node: FileNode) => void;
+  onRootContextMenu?: (position: { clientX: number; clientY: number }) => void;
   onDropFiles: (targetPath: string, files: FileList) => void;
   onMoveEntry: (sourcePath: string, targetDirectory: string) => void;
   claims?: TeamClaim[];
@@ -27,7 +28,8 @@ interface FileTreeProps {
 
 /** The beta renderer has text decorations, not interactive React row slots. */
 const TREE_ROW_CSS = `
-  [data-type="item"] { border-radius: 4px; margin: 0; font-size: 12px; }
+  [data-type="item"] { border-radius: 4px; margin: 0; font-size: 12px; overflow: hidden; }
+  [data-truncate-container] { --truncate-internal-single-line-height: var(--trees-row-height, 29px); height: var(--trees-row-height, 29px); }
   [data-item-section="decoration"] { padding-inline: 2px; }
   [data-item-section="decoration"] > span { display: flex; align-items: center; gap: 5px; }
   [data-item-section="decoration"] > span > span:first-child,
@@ -173,9 +175,9 @@ export const FileTree: React.FC<FileTreeProps> = (props) => {
     style.dataset.crewforgeTreeState = "true";
     const activePath = props.activeFilePath;
     style.textContent = [
-      activePath ? `[data-item-path="${CSS.escape(activePath)}"] { background: color-mix(in srgb, var(--trees-accent) 16%, transparent); box-shadow: inset 2px 0 var(--trees-accent); }
+      activePath ? `[data-item-path="${CSS.escape(activePath)}"] { background: rgba(var(--accent-rgb, 40, 103, 214), 0.16); box-shadow: inset 2px 0 var(--trees-accent); }
       [data-item-path="${CSS.escape(activePath)}"] [data-item-section="decoration"] > span > span:last-child { opacity: 1; }` : "",
-      dropTargetPath ? `[data-item-path="${CSS.escape(`${dropTargetPath}/`)}"] { background: color-mix(in srgb, var(--trees-accent) 20%, transparent); box-shadow: inset 0 0 0 1px var(--trees-accent); }` : "",
+      dropTargetPath ? `[data-item-path="${CSS.escape(`${dropTargetPath}/`)}"] { background: rgba(var(--accent-rgb, 40, 103, 214), 0.2); box-shadow: inset 0 0 0 1px var(--trees-accent); }` : "",
     ].join("\n");
     root.append(style);
     return () => style.remove();
@@ -225,7 +227,17 @@ export const FileTree: React.FC<FileTreeProps> = (props) => {
           } else if (event.key === "ArrowRight" && node.type === "file") stop(event);
           else if (event.key === "ArrowLeft" && isFiltering) { stop(event); model.focusParentItem(); }
         }}
-        onContextMenu={(event) => { if (eventRow(event.nativeEvent)) event.stopPropagation(); }}
+        onContextMenu={(event) => {
+          if (eventRow(event.nativeEvent)) {
+            event.stopPropagation();
+            return;
+          }
+          if (props.onRootContextMenu) {
+            event.preventDefault();
+            event.stopPropagation();
+            props.onRootContextMenu({ clientX: event.clientX, clientY: event.clientY });
+          }
+        }}
         onTouchStartCapture={(event) => {
           if (eventRow(event.nativeEvent)) event.stopPropagation();
         }}

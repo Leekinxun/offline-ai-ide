@@ -30,9 +30,15 @@ function launchBackend({
   pluginsDir,
   staticDir,
   onFolderPickerRequest,
+  onLog,
+  startupTimeoutMs,
 }) {
   const token = randomBytes(32).toString("base64url");
   const isLegacyWindows = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
+  const timeoutMs = typeof startupTimeoutMs === "number" && startupTimeoutMs > 0
+    ? startupTimeoutMs
+    : (isLegacyWindows ? 90000 : 30000);
+  const timeoutSec = Math.round(timeoutMs / 1000);
   const env = {
     ...process.env,
     ELECTRON_RUN_AS_NODE: "1",
@@ -54,6 +60,15 @@ function launchBackend({
     VLLM_API_URL: process.env.VLLM_API_URL || "http://127.0.0.1:8000/v1",
   };
 
+  const logLine = (tag, text) => {
+    if (typeof onLog !== "function") return;
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return;
+    try { onLog(`[backend:${tag}] ${trimmed}`); } catch {}
+  };
+
+  logLine("spawn", `execPath=${process.execPath} bootstrap=${bootstrapPath} legacyWindows=${isLegacyWindows} timeoutMs=${timeoutMs}`);
+
   const child = spawn(process.execPath, [bootstrapPath], {
     cwd: dataDir,
     env,
@@ -61,18 +76,38 @@ function launchBackend({
     windowsHide: true,
   });
 
-  child.stdout?.on("data", (chunk) => process.stdout.write(chunk));
-  child.stderr?.on("data", (chunk) => process.stderr.write(chunk));
+  let stderrTail = "";
+  const appendStderr = (chunk) => {
+    const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || "");
+    stderrTail = (stderrTail + text).slice(-4096);
+    logLine("stderr", text);
+  };
+  const lastStderrSummary = () => {
+    const lines = stderrTail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    return lines.length > 0 ? lines.slice(-3).join(" | ").slice(0, 320) : "";
+  };
+
+  child.stdout?.on("data", (chunk) => {
+    process.stdout.write(chunk);
+    logLine("stdout", Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk || ""));
+  });
+  child.stderr?.on("data", (chunk) => {
+    process.stderr.write(chunk);
+    appendStderr(chunk);
+  });
 
   let ended = false;
   let exitReason = null;
   const exited = new Promise((resolve) => {
     child.once("error", (error) => {
+      logLine("error", error && (error.stack || error.message) ? (error.stack || error.message) : String(error));
       exitReason = `无法启动本地服务（${error.code || error.message}）`;
     });
     child.once("exit", (code, signal) => {
       ended = true;
-      exitReason = exitReason ?? `本地服务已退出（代码 ${code ?? signal ?? "unknown"}）`;
+      logLine("exit", `code=${code ?? "null"} signal=${signal ?? "null"}`);
+      const detail = lastStderrSummary();
+      exitReason = exitReason ?? `本地服务已退出（代码 ${code ?? signal ?? "unknown"}${detail ? `：${detail}` : ""}）`;
       resolve(exitReason);
     });
   });
@@ -82,9 +117,11 @@ function launchBackend({
     const timeout = setTimeout(() => {
       if (!settled) {
         settled = true;
-        reject(new Error("本地服务启动超时（30秒）"));
+        const detail = lastStderrSummary();
+        logLine("timeout", `backend ready timed out after ${timeoutMs}ms${detail ? ` | stderr=${detail}` : ""}`);
+        reject(new Error(`本地服务启动超时（${timeoutSec}秒）${detail ? `\n${detail}` : ""}`));
       }
-    }, 30000);
+    }, timeoutMs);
 
     const onMessage = (message) => {
       if (!message || typeof message !== "object") return;
@@ -92,6 +129,7 @@ function launchBackend({
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
+        logLine("ready", message.url);
         checkHealth(message.url)
           .then(() => resolve(message.url))
           .catch(() => resolve(message.url));
@@ -99,7 +137,9 @@ function launchBackend({
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
-        reject(new Error(`本地服务启动失败（${message.phase || "startup"}: ${message.code || "unknown"}）`));
+        const detail = message.message || lastStderrSummary();
+        logLine("bootstrap-error", `${message.phase || "startup"}: ${message.code || "unknown"}${detail ? ` | ${detail}` : ""}`);
+        reject(new Error(`本地服务启动失败（${message.phase || "startup"}: ${message.code || "unknown"}）${detail ? `\n${detail}` : ""}`));
       } else if (message.type === "desktop-pick-folder") {
         if (typeof onFolderPickerRequest === "function") {
           onFolderPickerRequest(child, message);
@@ -115,11 +155,12 @@ function launchBackend({
         reject(err);
       }
     });
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
-        reject(new Error(`本地服务提前退出（代码 ${code ?? "unknown"}）`));
+        const detail = lastStderrSummary();
+        reject(new Error(`本地服务提前退出（代码 ${code ?? signal ?? "unknown"}）${detail ? `\n${detail}` : ""}`));
       }
     });
   });
