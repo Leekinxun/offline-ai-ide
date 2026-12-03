@@ -260,5 +260,10 @@ server.listen(config.port, config.host, () => {
   const displayHost = config.host === "0.0.0.0" ? "127.0.0.1" : config.host;
   const url = `http://${displayHost}:${address.port}`;
   console.log(`CrewForge running at ${url} (listening on ${config.host}:${address.port})`);
+  if (process.env.CROWNFORGE_STARTUP_LOG) {
+    try {
+      fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [index] listening ${url}\n`, "utf8");
+    } catch { /* ignore log errors */ }
+  }
   process.send?.({ type: "ready", url });
 });

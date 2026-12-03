@@ -1,10 +1,80 @@
 "use strict";
 
+const fs = require("node:fs");
+const path = require("node:path");
+
+function writeBootLog(message) {
+  const logPath = process.env.CROWNFORGE_STARTUP_LOG;
+  if (!logPath) return;
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [bootstrap] ${String(message)}\n`, "utf8");
+  } catch {
+    // Logging must never prevent backend startup.
+  }
+}
+
+function prependBundledToolsToPath() {
+  const candidates = [
+    path.join(__dirname, "vendor", "git", "cmd"),
+    path.join(__dirname, "node_modules", "@vscode", "ripgrep", "bin"),
+  ];
+  const existing = candidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  if (existing.length === 0) return;
+
+  const gitExe = path.join(__dirname, "vendor", "git", "cmd", "git.exe");
+  if (fs.existsSync(gitExe)) {
+    process.env.CROWNFORGE_BUNDLED_GIT = gitExe;
+  }
+
+  const currentPath = process.env.PATH || process.env.Path || "";
+  const currentEntries = new Set(
+    currentPath
+      .split(path.delimiter)
+      .filter(Boolean)
+      .map((entry) => (process.platform === "win32" ? entry.toLowerCase() : entry)),
+  );
+  const toPrepend = existing.filter(
+    (dir) => !currentEntries.has(process.platform === "win32" ? dir.toLowerCase() : dir),
+  );
+  if (toPrepend.length > 0) {
+    const nextPath = currentPath ? `${toPrepend.join(path.delimiter)}${path.delimiter}${currentPath}` : toPrepend.join(path.delimiter);
+    process.env.PATH = nextPath;
+  }
+  writeBootLog(`bundled-tools: ${existing.join(", ")}`);
+}
+
+process.on("warning", (warning) => {
+  const detail = warning && (warning.stack || warning.message) ? String(warning.stack || warning.message) : String(warning);
+  writeBootLog(`warning: ${detail}`);
+});
+
+process.on("unhandledRejection", (reason) => {
+  const detail = reason && (reason.stack || reason.message) ? String(reason.stack || reason.message) : String(reason);
+  writeBootLog(`unhandledRejection: ${detail}`);
+  console.error(`[CrewForge] Unhandled rejection: ${detail}`);
+});
+
+process.on("uncaughtException", (error) => {
+  const detail = error && (error.stack || error.message) ? String(error.stack || error.message) : String(error);
+  writeBootLog(`uncaughtException: ${detail}`);
+  console.error(`[CrewForge] Uncaught exception: ${detail}`);
+  // Flush and exit cleanly with code 1 instead of crashing silently.
+  process.exit(1);
+});
+
 function fail(error) {
   const code = error && ["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND", "ERR_DLOPEN_FAILED", "ERR_INVALID_PACKAGE_CONFIG", "ERR_UNKNOWN_FILE_EXTENSION", "EACCES"].includes(error.code)
     ? error.code
     : "STARTUP_FAILED";
   const detail = error && (error.stack || error.message) ? String(error.stack || error.message) : String(error || "");
+  writeBootLog(`fail(${code}): ${detail}`);
   console.error(`CrewForge backend failed to load (${code}): ${detail}`);
   if (typeof process.send === "function") {
     try {
@@ -21,11 +91,13 @@ function fail(error) {
 }
 
 try {
-  // Electron 22 embeds Node 16, which lacks the Web APIs used by the backend.
+  writeBootLog(`entry: pid=${process.pid} node=${process.version} arch=${process.arch} cwd=${process.cwd()}`);
+  prependBundledToolsToPath();
+
+  // Electron 22 embeds Node 16, which lacks some Web APIs used by the backend.
   // Install one matching set before loading any ES modules that might capture them.
   const { serialize, deserialize } = require("node:v8");
   const { pathToFileURL } = require("node:url");
-  const path = require("node:path");
 
   const webApis = ["fetch", "Headers", "Request", "Response", "FormData"];
   if (webApis.some((name) => typeof globalThis[name] !== "function")) {
@@ -53,6 +125,16 @@ try {
           }
         };
   }
+  if (typeof AbortSignal.timeout !== "function") {
+    AbortSignal.timeout = (ms) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+      }, ms);
+      timer.unref?.();
+      return controller.signal;
+    };
+  }
   if (typeof AbortSignal.any !== "function") {
     const owners = new WeakMap();
     const finalizer = new FinalizationRegistry((cleanup) => cleanup());
@@ -75,8 +157,6 @@ try {
       const token = {};
       const cleanup = makeCleanup(listeners, token);
       const controllerRef = new WeakRef(controller);
-      // Keep the controller alive while callers hold the returned signal, then
-      // release source listeners if that signal is discarded before any abort.
       owners.set(controller.signal, controller);
       finalizer.register(controller.signal, cleanup, token);
       for (const signal of sources) {
@@ -93,6 +173,7 @@ try {
     };
   }
 
+  writeBootLog("polyfills-ready: importing dist/index.js");
   const entryUrl = pathToFileURL(path.join(__dirname, "dist", "index.js")).href;
   import(entryUrl).catch(fail);
 } catch (error) {

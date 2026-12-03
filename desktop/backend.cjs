@@ -1,10 +1,60 @@
 const { spawn } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
+const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 
 const tokenHeader = "X-CrownForge-Desktop-Bootstrap";
+
+function isBreakpointExitCode(code) {
+  return code === 2147483651 || code === -2147483645 || code === 0x80000003;
+}
+
+function formatExitCodeDetail(code, signal) {
+  if (isBreakpointExitCode(code)) {
+    return `${code} (0x80000003，通常为内存不足、系统补丁缺失或安全软件拦截所致)`;
+  }
+  return `${code ?? signal ?? "unknown"}`;
+}
+
+function mergeBundledToolPath(env, bootstrapPath) {
+  const backendDir = path.dirname(bootstrapPath);
+  const candidates = [
+    path.join(backendDir, "vendor", "git", "cmd"),
+    path.join(backendDir, "node_modules", "@vscode", "ripgrep", "bin"),
+  ];
+  const existing = candidates.filter((dir) => {
+    try {
+      return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  if (existing.length === 0) return;
+
+  const gitExe = path.join(backendDir, "vendor", "git", "cmd", "git.exe");
+  if (fs.existsSync(gitExe)) {
+    env.CROWNFORGE_BUNDLED_GIT = gitExe;
+  }
+
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") || "PATH";
+  const currentPath = env[pathKey] || "";
+  const currentEntries = new Set(
+    currentPath
+      .split(path.delimiter)
+      .filter(Boolean)
+      .map((entry) => (process.platform === "win32" ? entry.toLowerCase() : entry)),
+  );
+  const toPrepend = existing.filter(
+    (dir) => !currentEntries.has(process.platform === "win32" ? dir.toLowerCase() : dir),
+  );
+  if (toPrepend.length > 0) {
+    env[pathKey] = currentPath
+      ? `${toPrepend.join(path.delimiter)}${path.delimiter}${currentPath}`
+      : toPrepend.join(path.delimiter);
+  }
+}
 
 function checkHealth(origin) {
   return new Promise((resolve, reject) => {
@@ -31,7 +81,9 @@ function launchBackend({
   staticDir,
   onFolderPickerRequest,
   onLog,
+  logFilePath,
   startupTimeoutMs,
+  v8MaxOldSpaceMb,
 }) {
   const token = randomBytes(32).toString("base64url");
   const isLegacyWindows = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
@@ -45,6 +97,7 @@ function launchBackend({
     CREWFORGE_DESKTOP: "1",
     CROWNFORGE_DESKTOP_RUNTIME: "electron",
     CROWNFORGE_DESKTOP_BOOTSTRAP_TOKEN: token,
+    ...(logFilePath ? { CROWNFORGE_STARTUP_LOG: logFilePath } : {}),
     ...(isLegacyWindows && process.env.CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL === undefined
       ? { CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL: "1" }
       : {}),
@@ -60,6 +113,21 @@ function launchBackend({
     VLLM_API_URL: process.env.VLLM_API_URL || "http://127.0.0.1:8000/v1",
   };
 
+  // Strip inherited NODE_OPTIONS so host Node 18/20/22 flags never crash Electron 22's Node 16.
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === "node_options") delete env[key];
+  }
+  mergeBundledToolPath(env, bootstrapPath);
+
+  const nodeArgs = [];
+  const effectiveHeapMb = typeof v8MaxOldSpaceMb === "number" && v8MaxOldSpaceMb > 0
+    ? v8MaxOldSpaceMb
+    : (isLegacyWindows ? 1536 : 0);
+  if (effectiveHeapMb > 0) {
+    nodeArgs.push(`--max-old-space-size=${effectiveHeapMb}`);
+  }
+  nodeArgs.push(bootstrapPath);
+
   const logLine = (tag, text) => {
     if (typeof onLog !== "function") return;
     const trimmed = String(text || "").trim();
@@ -67,9 +135,12 @@ function launchBackend({
     try { onLog(`[backend:${tag}] ${trimmed}`); } catch {}
   };
 
-  logLine("spawn", `execPath=${process.execPath} bootstrap=${bootstrapPath} legacyWindows=${isLegacyWindows} timeoutMs=${timeoutMs}`);
+  logLine(
+    "spawn",
+    `execPath=${process.execPath} args=${JSON.stringify(nodeArgs)} legacyWindows=${isLegacyWindows} timeoutMs=${timeoutMs} bundledGit=${env.CROWNFORGE_BUNDLED_GIT || "none"}`,
+  );
 
-  const child = spawn(process.execPath, [bootstrapPath], {
+  const child = spawn(process.execPath, nodeArgs, {
     cwd: dataDir,
     env,
     stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -107,7 +178,7 @@ function launchBackend({
       ended = true;
       logLine("exit", `code=${code ?? "null"} signal=${signal ?? "null"}`);
       const detail = lastStderrSummary();
-      exitReason = exitReason ?? `本地服务已退出（代码 ${code ?? signal ?? "unknown"}${detail ? `：${detail}` : ""}）`;
+      exitReason = exitReason ?? `本地服务已退出（代码 ${formatExitCodeDetail(code, signal)}${detail ? `：${detail}` : ""}）`;
       resolve(exitReason);
     });
   });
@@ -160,7 +231,9 @@ function launchBackend({
         settled = true;
         clearTimeout(timeout);
         const detail = lastStderrSummary();
-        reject(new Error(`本地服务提前退出（代码 ${code ?? signal ?? "unknown"}）${detail ? `\n${detail}` : ""}`));
+        const err = new Error(`本地服务提前退出（代码 ${formatExitCodeDetail(code, signal)}）${detail ? `\n${detail}` : ""}`);
+        err.exitCode = code;
+        reject(err);
       }
     });
   });
@@ -177,6 +250,14 @@ function launchBackend({
         }
         const forceKill = setTimeout(() => {
           if (!ended) {
+            if (process.platform === "win32" && child.pid) {
+              try {
+                spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+                  windowsHide: true,
+                  stdio: "ignore",
+                });
+              } catch {}
+            }
             try { child.kill("SIGTERM"); } catch {}
           }
         }, 3000);
@@ -191,4 +272,4 @@ function launchBackend({
   return { token, ready, exited, stop, child };
 }
 
-module.exports = { launchBackend, checkHealth, tokenHeader };
+module.exports = { launchBackend, checkHealth, tokenHeader, isBreakpointExitCode, mergeBundledToolPath };

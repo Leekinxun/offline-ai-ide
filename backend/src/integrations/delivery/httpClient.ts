@@ -91,12 +91,17 @@ export class ProviderHttpClient {
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      const onParentAbort = () => controller.abort(input.signal?.reason);
+      if (input.signal) {
+        if (input.signal.aborted) controller.abort(input.signal.reason);
+        else input.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
       try {
         const response = await this.fetchImpl(target, {
           method,
           headers: { Accept: "application/json", ...(input.body === undefined ? {} : { "Content-Type": "application/json" }), ...(input.headers || {}) },
           ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
-          signal: input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal,
+          signal: controller.signal,
           redirect: "manual",
         });
         if (response.status >= 300 && response.status < 400) {
@@ -133,7 +138,10 @@ export class ProviderHttpClient {
           continue;
         }
         throw new ProviderNetworkError(safeMessage(error, secrets), !safe);
-      } finally { clearTimeout(timer); }
+      } finally {
+        clearTimeout(timer);
+        input.signal?.removeEventListener("abort", onParentAbort);
+      }
     }
     throw lastError instanceof Error ? lastError : new ProviderNetworkError("Provider request failed", !safe);
   }

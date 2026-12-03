@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
@@ -55,20 +56,47 @@ for (const file of ["package.json", "package-lock.json", "bootstrap.cjs"]) {
 }
 if (codexRuntime) fs.cpSync(codexRuntime, path.join(stageDir, "backend/vendor/codex", `win-${targetArch}`), { recursive: true });
 npm(["ci", "--omit=dev"], path.join(stageDir, "backend"));
+function ensureVerifiedArchive({ name, url, sha256 }) {
+  const cacheDir = path.join(os.tmpdir(), "crownforge-vendor-cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const archive = path.join(cacheDir, name);
+  const hashFile = (filePath) => crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+  if (!fs.existsSync(archive) || hashFile(archive) !== sha256) {
+    const curlCmd = process.platform === "win32" ? "curl.exe" : "curl";
+    run(curlCmd, ["--fail", "--location", "--silent", "--show-error", "--output", archive, url], desktopDir);
+  }
+  const actualHash = hashFile(archive);
+  if (actualHash !== sha256) {
+    throw new Error(`${name} checksum mismatch (expected ${sha256}, got ${actualHash})`);
+  }
+  return archive;
+}
+
 if (target === "win7-x64") {
   npm(["install", "--omit=dev", "--save-exact", "--ignore-scripts", "@vscode/ripgrep@1.15.9"], path.join(stageDir, "backend"));
-  const archive = path.join(stageDir, "ripgrep-win7.zip");
-  const curlCmd = process.platform === "win32" ? "curl.exe" : "curl";
-  run(curlCmd, ["--fail", "--location", "--silent", "--show-error", "--output", archive,
-    "https://github.com/microsoft/ripgrep-prebuilt/releases/download/v13.0.0-10/ripgrep-v13.0.0-10-x86_64-pc-windows-msvc.zip"], desktopDir);
-  const archiveHash = crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex");
-  if (archiveHash !== "7b35b95cf3d7f92d8fe087006899617b1b5a6dac4bbed5d4f6ace6f0934799dc") {
-    throw new Error("Windows 7 ripgrep archive checksum mismatch");
-  }
+  const ripgrepArchive = ensureVerifiedArchive({
+    name: "ripgrep-v13.0.0-10-x86_64-pc-windows-msvc.zip",
+    url: "https://github.com/microsoft/ripgrep-prebuilt/releases/download/v13.0.0-10/ripgrep-v13.0.0-10-x86_64-pc-windows-msvc.zip",
+    sha256: "7b35b95cf3d7f92d8fe087006899617b1b5a6dac4bbed5d4f6ace6f0934799dc",
+  });
   const binDir = path.join(stageDir, "backend", "node_modules", "@vscode", "ripgrep", "bin");
   fs.mkdirSync(binDir, { recursive: true });
   const tarCmd = process.platform === "win32" ? "tar.exe" : "tar";
-  run(tarCmd, ["-xf", archive, "-C", binDir], desktopDir);
+  run(tarCmd, ["-xf", ripgrepArchive, "-C", binDir], desktopDir);
+
+  // Bundle MinGit 2.46.2 (64-bit) — the last official Git for Windows release supporting Windows 7.
+  const minGitArchive = ensureVerifiedArchive({
+    name: "MinGit-2.46.2-64-bit.zip",
+    url: "https://github.com/git-for-windows/git/releases/download/v2.46.2.windows.1/MinGit-2.46.2-64-bit.zip",
+    sha256: "0dca60869825ceb8b6108be69f0c536174fbca45e11300f2c14c34632d8238ed",
+  });
+  const gitDir = path.join(stageDir, "backend", "vendor", "git");
+  fs.mkdirSync(gitDir, { recursive: true });
+  run(tarCmd, ["-xf", minGitArchive, "-C", gitDir], desktopDir);
+  const stagedGitExe = path.join(gitDir, "cmd", "git.exe");
+  if (!fs.existsSync(stagedGitExe)) {
+    throw new Error(`Bundled Windows 7 git.exe is missing: ${stagedGitExe}`);
+  }
 }
 const stagedRipgrepBin = path.join(stageDir, "backend", "node_modules", "@vscode", "ripgrep", "bin", target.startsWith("win") ? "rg.exe" : "rg");
 let ripgrepPath = stagedRipgrepBin;
@@ -121,7 +149,7 @@ const config = {
   directories: { output: path.join(rootDir, "desktop-dist", target) },
   files: ["main.cjs", "backend.cjs", "preload.cjs", "preferences.cjs", "bridge-policy.cjs", "package.json"],
   extraResources: [
-    { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
+    { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "vendor/git/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
     { from: path.join(stageDir, "backend", "node_modules"), to: "backend/node_modules", filter: ["**/*", "!**/.bin/**"] },
     { from: path.join(stageDir, "frontend"), to: "frontend" },
     { from: path.join(stageDir, "plugins"), to: "plugins" },
@@ -158,6 +186,8 @@ if (target === "win7-x64") {
   if (!fs.existsSync(ptyNode)) throw new Error(`Windows 7 pty.node is missing: ${ptyNode}`);
   const rgExe = path.join(packageResources, "backend", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe");
   if (!fs.existsSync(rgExe)) throw new Error(`Windows 7 rg.exe is missing: ${rgExe}`);
+  const gitExe = path.join(packageResources, "backend", "vendor", "git", "cmd", "git.exe");
+  if (!fs.existsSync(gitExe)) throw new Error(`Windows 7 bundled git.exe is missing: ${gitExe}`);
 }
 if (codexRuntime) verifyCodexRuntime(path.join(packageResources, "backend/vendor/codex", `win-${targetArch}`), targetArch);
 for (const name of fs.readdirSync(config.directories.output)) {

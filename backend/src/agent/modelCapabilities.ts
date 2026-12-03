@@ -48,16 +48,21 @@ export async function getModelCapabilities(
   let warning = "Model metadata did not expose a token limit; using the safe fallback.";
 
   for (const candidate of buildProbeCandidates(settings.apiUrl, settings.modelName)) {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(settings.signal?.reason);
+    const timer = setTimeout(() => controller.abort(new Error("Capability probe timeout")), PROBE_TIMEOUT_MS);
+    timer.unref?.();
+    if (settings.signal) {
+      if (settings.signal.aborted) controller.abort(settings.signal.reason);
+      else settings.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
     try {
       settings.signal?.throwIfAborted();
-      const timeoutSignal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
       const response = await fetch(candidate.url, {
         method: candidate.method,
         headers: buildHeaders(settings.apiKey),
         ...(candidate.body ? { body: JSON.stringify(candidate.body) } : {}),
-        signal: settings.signal
-          ? AbortSignal.any([timeoutSignal, settings.signal])
-          : timeoutSignal,
+        signal: controller.signal,
       });
       if (!response.ok) continue;
       const payload = (await response.json()) as unknown;
@@ -66,6 +71,9 @@ export async function getModelCapabilities(
     } catch {
       settings.signal?.throwIfAborted();
       // Capability probing is best-effort and must never block a normal run.
+    } finally {
+      clearTimeout(timer);
+      settings.signal?.removeEventListener("abort", onParentAbort);
     }
   }
 

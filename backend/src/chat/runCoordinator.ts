@@ -11,6 +11,7 @@ import { subscribeTeamAccessChanges } from "../team/teamManager.js";
 import { stopAgentProcesses } from "../agent/processTools.js";
 import fs from "node:fs";
 import path from "node:path";
+import { setMaxListeners } from "node:events";
 import { LiveTranscript } from "./liveTranscript.js";
 import { countAgentQuestions, subscribeAgentQuestionChanges } from "./agentQuestions.js";
 import { subscribeApprovalModeChanges } from "./fullAccess.js";
@@ -36,8 +37,18 @@ export interface RunControlState {
   createAbortSignal: () => AbortSignal;
 }
 
+function createManagedAbortController(): AbortController {
+  const controller = new AbortController();
+  try {
+    setMaxListeners(0, controller.signal);
+  } catch {
+    // Older runtimes without EventTarget setMaxListeners support can ignore this.
+  }
+  return controller;
+}
+
 function createRunControlState(): RunControlState {
-  let abortController = new AbortController();
+  let abortController = createManagedAbortController();
   return {
     stopped: false,
     stop(requestId?: string) {
@@ -49,7 +60,7 @@ function createRunControlState(): RunControlState {
       abortController.abort();
       this.stopped = false;
       this.requestId = undefined;
-      abortController = new AbortController();
+      abortController = createManagedAbortController();
     },
     createAbortSignal() { return abortController.signal; },
   };

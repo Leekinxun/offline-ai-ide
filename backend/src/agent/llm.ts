@@ -191,7 +191,6 @@ export async function fetchWithRequestTimeout(
       signal: controller.signal,
     });
   } catch (error) {
-    options.signal?.removeEventListener("abort", onParentAbort);
     if (timedOut && !options.signal?.aborted) {
       throw new ProviderRequestError({
         code: "timeout",
@@ -205,6 +204,7 @@ export async function fetchWithRequestTimeout(
     throw error;
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
   }
 }
 

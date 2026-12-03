@@ -192,22 +192,39 @@ async function handleFolderPickerRequest(child, message) {
 async function startBackend(data) {
   const bootstrapPath = bundledPath(path.join("backend", "bootstrap.cjs"));
   const staticDir = bundledPath(app.isPackaged ? "frontend" : path.join("frontend", "dist"));
+  const logFilePath = resolveStartupLogPath();
 
-  activeBackend = launchBackend({
-    bootstrapPath,
-    dataDir: data.dataDir,
-    workspaceDir: data.workspaceDir,
-    usersPath: data.usersPath,
-    appSettingsPath: data.appSettingsPath,
-    pluginsDir: data.pluginsDir,
-    staticDir,
-    onFolderPickerRequest: handleFolderPickerRequest,
-    onLog: appendStartupLog,
-  });
+  const launchOnce = (extra = {}) => {
+    activeBackend = launchBackend({
+      bootstrapPath,
+      dataDir: data.dataDir,
+      workspaceDir: data.workspaceDir,
+      usersPath: data.usersPath,
+      appSettingsPath: data.appSettingsPath,
+      pluginsDir: data.pluginsDir,
+      staticDir,
+      onFolderPickerRequest: handleFolderPickerRequest,
+      onLog: appendStartupLog,
+      logFilePath,
+      ...extra,
+    });
+    desktopBootstrapToken = activeBackend.token;
+    return activeBackend.ready;
+  };
 
-  desktopBootstrapToken = activeBackend.token;
-  backendUrl = await activeBackend.ready;
-  return backendUrl;
+  try {
+    backendUrl = await launchOnce();
+    return backendUrl;
+  } catch (error) {
+    const code = error && error.exitCode;
+    const isBreakpoint = code === 2147483651 || code === -2147483645 || code === 0x80000003;
+    if (process.platform === "win32" && isBreakpoint) {
+      appendStartupLog(`[main:retry-backend] retrying backend with conservative V8 heap after exitCode=${code}`);
+      backendUrl = await launchOnce({ v8MaxOldSpaceMb: 1024 });
+      return backendUrl;
+    }
+    throw error;
+  }
 }
 
 function installBootstrapRequestHeaders() {

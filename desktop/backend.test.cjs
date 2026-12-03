@@ -4,7 +4,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { checkHealth, launchBackend, tokenHeader } = require("./backend.cjs");
+const { checkHealth, isBreakpointExitCode, launchBackend, mergeBundledToolPath, tokenHeader } = require("./backend.cjs");
 
 test("tokenHeader matches CrownForge bootstrap header contract", () => {
   assert.equal(tokenHeader, "X-CrownForge-Desktop-Bootstrap");
@@ -61,4 +61,26 @@ test("launchBackend includes stderr summary and forwards logs on early exit", as
   await assert.rejects(handle.ready, /BOOM_WIN7_DIAGNOSTIC/);
   await handle.exited;
   assert.ok(logs.some((line) => line.includes("BOOM_WIN7_DIAGNOSTIC")));
+});
+
+test("mergeBundledToolPath prepends bundled MinGit cmd dir and sets CROWNFORGE_BUNDLED_GIT", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "crownforge-gitpath-test-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const gitCmdDir = path.join(tempDir, "vendor", "git", "cmd");
+  fs.mkdirSync(gitCmdDir, { recursive: true });
+  const gitExe = path.join(gitCmdDir, "git.exe");
+  fs.writeFileSync(gitExe, "stub", "utf8");
+
+  const env = { Path: "/usr/bin" };
+  mergeBundledToolPath(env, path.join(tempDir, "bootstrap.cjs"));
+  assert.equal(env.CROWNFORGE_BUNDLED_GIT, gitExe);
+  assert.ok(env.Path.startsWith(gitCmdDir));
+  assert.equal(env.PATH, undefined);
+});
+
+test("isBreakpointExitCode recognizes Windows 0x80000003 signed and unsigned forms", () => {
+  assert.equal(isBreakpointExitCode(2147483651), true);
+  assert.equal(isBreakpointExitCode(-2147483645), true);
+  assert.equal(isBreakpointExitCode(0x80000003), true);
+  assert.equal(isBreakpointExitCode(1), false);
 });

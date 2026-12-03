@@ -317,6 +317,11 @@ class McpEndpointSession {
       const startedAt = Date.now();
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      const onExternalAbort = () => controller.abort(externalSignal?.reason);
+      if (externalSignal) {
+        if (externalSignal.aborted) controller.abort(externalSignal.reason);
+        else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
       try {
         const response = await fetch(this.remoteTarget.url, {
           method: "POST",
@@ -327,9 +332,7 @@ class McpEndpointSession {
             method,
             params,
           }),
-          signal: externalSignal
-            ? AbortSignal.any([controller.signal, externalSignal])
-            : controller.signal,
+          signal: controller.signal,
           // A redirect is a new network destination. Never follow it implicitly.
           redirect: "manual",
         });
@@ -363,6 +366,7 @@ class McpEndpointSession {
         throw redactMcpError(error, this.oauthToken ? [this.oauthToken] : []);
       } finally {
         clearTimeout(timeout);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
       }
     }
     throw lastError instanceof Error ? lastError : new Error("MCP request failed");

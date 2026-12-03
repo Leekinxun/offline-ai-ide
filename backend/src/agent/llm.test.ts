@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readChatCompletionResponse } from "./llm.js";
+import { fetchWithRequestTimeout, readChatCompletionResponse } from "./llm.js";
 
 function sseResponse(parts: string[]): Response {
   const encoder = new TextEncoder();
@@ -95,4 +95,24 @@ test("reasoning deltas reach consumers before the SSE response finishes", async 
   writer.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"final"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
   writer.close();
   assert.equal((await pending).choices[0].message.content, "final");
+});
+
+test("fetchWithRequestTimeout detaches abort listeners across repeated requests on one signal", async () => {
+  const originalFetch = globalThis.fetch;
+  const warnings: string[] = [];
+  const onWarning = (warning: Error) => warnings.push(`${warning.name}: ${warning.message}`);
+  process.on("warning", onWarning);
+  globalThis.fetch = (async () => Response.json({ ok: true })) as typeof fetch;
+  try {
+    const controller = new AbortController();
+    for (let i = 0; i < 20; i += 1) {
+      const response = await fetchWithRequestTimeout("http://127.0.0.1/test", { method: "POST" }, { signal: controller.signal, requestTimeoutMs: 5000 });
+      assert.equal(response.ok, true);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(warnings.filter((w) => w.includes("MaxListenersExceededWarning")), []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    process.off("warning", onWarning);
+  }
 });
