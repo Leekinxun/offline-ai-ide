@@ -122,7 +122,7 @@ function launchBackend({
   const nodeArgs = [];
   const effectiveHeapMb = typeof v8MaxOldSpaceMb === "number" && v8MaxOldSpaceMb > 0
     ? v8MaxOldSpaceMb
-    : (isLegacyWindows ? 1536 : 0);
+    : 0;
   if (effectiveHeapMb > 0) {
     nodeArgs.push(`--max-old-space-size=${effectiveHeapMb}`);
   }

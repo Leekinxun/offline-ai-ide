@@ -199,7 +199,7 @@ export function atomicWriteFile(workspaceDir: string, filePath: string, content:
     if (current.content !== preimage || fs.realpathSync.native(path.dirname(current.target)) !== parent) {
       throw new Error(`File changed before committing the edit: ${filePath}`);
     }
-    if (current.stat) fs.fchmodSync(descriptor, current.stat.mode & 0o777);
+    if (current.stat && process.platform !== "win32") fs.fchmodSync(descriptor, current.stat.mode & 0o777);
     fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = undefined;

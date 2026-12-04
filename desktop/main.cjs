@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, session, shell, webContents } = require("electron");
+const { app, BrowserWindow, clipboard, crashReporter, dialog, ipcMain, Menu, session, shell, webContents } = require("electron");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -26,6 +26,12 @@ if (process.platform === "win32") {
 
 app.setName(app.isPackaged ? "CrownForge" : "CrownForge Dev");
 app.setAppUserModelId("com.crownforge.desktop");
+
+if (crashReporter && typeof crashReporter.start === "function") {
+  try {
+    crashReporter.start({ uploadToServer: false });
+  } catch { /* ignore crashReporter setup issues on legacy OS */ }
+}
 
 if (process.env.CREWFORGE_DESKTOP_DATA_DIR) {
   const userData = path.resolve(process.env.CREWFORGE_DESKTOP_DATA_DIR);

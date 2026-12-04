@@ -16,8 +16,19 @@ function isTrustedUiUrl(value, backendUrl) {
 function isTrustedSender(event, backendUrl, registeredContents) {
   const contents = event?.sender;
   const frame = event?.senderFrame;
-  return Boolean(contents && registeredContents.has(contents) && !contents.isDestroyed() && frame &&
-    frame === contents.mainFrame && isTrustedUiUrl(frame.url, backendUrl) && isTrustedUiUrl(contents.getURL(), backendUrl));
+  const mainFrame = contents?.mainFrame;
+  const sameMainFrame = Boolean(
+    frame && (
+      frame === mainFrame ||
+      (mainFrame &&
+        Number.isSafeInteger(frame.routingId) &&
+        Number.isSafeInteger(frame.processId) &&
+        frame.routingId === mainFrame.routingId &&
+        frame.processId === mainFrame.processId)
+    ),
+  );
+  return Boolean(contents && registeredContents.has(contents) && !contents.isDestroyed() && sameMainFrame &&
+    isTrustedUiUrl(frame.url, backendUrl) && isTrustedUiUrl(contents.getURL(), backendUrl));
 }
 
 function isLoopbackHost(hostname) {

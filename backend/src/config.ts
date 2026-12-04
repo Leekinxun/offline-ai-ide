@@ -473,7 +473,9 @@ function writeExclusivePrivateFile(filePath: string, bytes: string): void {
   const fd = fs.openSync(filePath, flags, 0o600);
   try {
     if (!fs.fstatSync(fd).isFile()) throw new Error("Private backup target must be a regular file");
-    fs.fchmodSync(fd, 0o600); fs.writeFileSync(fd, bytes, "utf8"); fs.fsyncSync(fd);
+    if (process.platform !== "win32") fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, bytes, "utf8");
+    fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
 }
 
@@ -481,7 +483,10 @@ function replacePrivateSettingsFile(configPath: string, bytes: string): void {
   if (fs.existsSync(configPath) && fs.lstatSync(configPath).isSymbolicLink()) throw new Error("App settings path cannot be a symlink");
   const temp = `${configPath}.${process.pid}.${Date.now()}.tmp`;
   writeExclusivePrivateFile(temp, bytes);
-  try { fs.renameSync(temp, configPath); fs.chmodSync(configPath, 0o600); }
+  try {
+    fs.renameSync(temp, configPath);
+    if (process.platform !== "win32") fs.chmodSync(configPath, 0o600);
+  }
   catch (error) { try { fs.unlinkSync(temp); } catch { /* best effort cleanup */ } throw error; }
 }
 

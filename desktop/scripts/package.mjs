@@ -122,16 +122,35 @@ if (!isCross) {
 }
 
 if (target.startsWith("win")) {
-  const winPrebuildDir = path.join(stageDir, "backend", "node_modules", "node-pty", "prebuilds", "win32-x64");
+  const ptyRoot = path.join(stageDir, "backend", "node_modules", "node-pty");
+  const winPrebuildDir = path.join(ptyRoot, "prebuilds", "win32-x64");
   if (!fs.existsSync(winPrebuildDir)) {
     const srcPrebuildDir = path.join(rootDir, "backend", "node_modules", "node-pty", "prebuilds", "win32-x64");
     if (fs.existsSync(srcPrebuildDir)) {
       fs.cpSync(srcPrebuildDir, winPrebuildDir, { recursive: true });
     }
   }
-  const ptyBuildDir = path.join(stageDir, "backend", "node_modules", "node-pty", "build");
+  const ptyBuildDir = path.join(ptyRoot, "build");
   if (fs.existsSync(ptyBuildDir)) {
     fs.rmSync(ptyBuildDir, { recursive: true, force: true });
+  }
+  // Remove non-matching platform prebuilds, Win10 ConPTY bloat on Win7, and ~28 MB of .pdb symbols.
+  const prebuildsRoot = path.join(ptyRoot, "prebuilds");
+  if (fs.existsSync(prebuildsRoot)) {
+    for (const archDir of fs.readdirSync(prebuildsRoot)) {
+      if (archDir !== `win32-${targetArch}`) {
+        fs.rmSync(path.join(prebuildsRoot, archDir), { recursive: true, force: true });
+      }
+    }
+  }
+  if (target === "win7-x64") {
+    fs.rmSync(path.join(ptyRoot, "third_party"), { recursive: true, force: true });
+    fs.rmSync(path.join(winPrebuildDir, "conpty"), { recursive: true, force: true });
+    for (const entry of fs.existsSync(winPrebuildDir) ? fs.readdirSync(winPrebuildDir) : []) {
+      if (entry.endsWith(".pdb")) {
+        fs.rmSync(path.join(winPrebuildDir, entry), { force: true });
+      }
+    }
   }
 }
 
