@@ -1,6 +1,7 @@
 import fs from "fs";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { spawn, spawnSync } from "child_process";
@@ -112,13 +113,20 @@ function workspaceRoot(workspaceDir: string): string {
 
 // Lazily load node-pty on first terminal launch so native addon loading never
 // slows down or interferes with desktop/Win7 backend startup.
+// On Windows 7/8 (NT 6.x), prebuilt node-pty WinPTY binaries + worker_threads
+// under Electron 22 ELECTRON_RUN_AS_NODE can trigger a native 0x80000003 crash,
+// so default to the pure child_process shell fallback unless explicitly opted in.
 const requireFromModule = createRequire(import.meta.url);
+const isLegacyWindowsHost = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
 let ptyOverride: typeof import("node-pty") | null | undefined;
 let lazyPtyLoaded = false;
 let lazyPty: typeof import("node-pty") | null = null;
 
 function resolveNodePty(): typeof import("node-pty") | null {
   if (ptyOverride !== undefined) return ptyOverride;
+  if (isLegacyWindowsHost && process.env.CROWNFORGE_WIN7_ENABLE_NODE_PTY !== "1") {
+    return null;
+  }
   if (!lazyPtyLoaded) {
     lazyPtyLoaded = true;
     try {
@@ -263,13 +271,51 @@ function launchFallback(workspaceDir: string): TerminalProcess {
   });
   const stdoutDecoder = new StringDecoder("utf8"); const stderrDecoder = new StringDecoder("utf8");
   let dataListener: ((data: string) => void) | undefined;
+  let windowsLineBuffer = "";
   proc.stdin?.on("error", () => { /* exit/input race is reported by the child exit */ });
+  const writeToFallback = (data: string) => {
+    if (!windows) {
+      proc.stdin?.write(data);
+      return;
+    }
+    // Windows cmd.exe over pipes does not perform PTY line-discipline echoing.
+    // Provide clean interactive line editing for xterm.js without loading WinPTY.
+    for (let i = 0; i < data.length; i += 1) {
+      const ch = data[i];
+      if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && data[i + 1] === "\n") i += 1;
+        dataListener?.("\r\n");
+        const line = windowsLineBuffer;
+        windowsLineBuffer = "";
+        proc.stdin?.write(`${line}\r\n`);
+      } else if (ch === "\x7f" || ch === "\b") {
+        if (windowsLineBuffer.length > 0) {
+          windowsLineBuffer = windowsLineBuffer.slice(0, -1);
+          dataListener?.("\b \b");
+        }
+      } else if (ch === "\x03") {
+        windowsLineBuffer = "";
+        dataListener?.("^C\r\n");
+      } else if (ch >= " " || ch === "\t") {
+        windowsLineBuffer += ch;
+        dataListener?.(ch);
+      }
+    }
+  };
   return {
     pid: proc.pid || 0,
-    write: (data) => { proc.stdin?.write(data); }, resize: () => { /* pipe fallback has no resize protocol */ },
+    write: writeToFallback, resize: () => { /* pipe fallback has no resize protocol */ },
     terminate: () => {
       if (proc.exitCode !== null || proc.signalCode !== null) return;
-      try { if (windows) proc.kill("SIGTERM"); else process.kill(-proc.pid!, "SIGTERM"); } catch { /* exited */ }
+      try {
+        if (windows && proc.pid) {
+          spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+        } else if (windows) {
+          proc.kill("SIGTERM");
+        } else {
+          process.kill(-proc.pid!, "SIGTERM");
+        }
+      } catch { /* exited */ }
       force = setTimeout(() => { try { if (windows) proc.kill("SIGKILL"); else process.kill(-proc.pid!, "SIGKILL"); } catch { /* exited */ } }, 2000); force.unref?.();
     },
     onData: (listener) => { dataListener = listener; proc.stdout?.on("data", (data: Buffer) => listener(stdoutDecoder.write(data))); proc.stderr?.on("data", (data: Buffer) => listener(stderrDecoder.write(data))); },
@@ -281,8 +327,20 @@ function launchFallback(workspaceDir: string): TerminalProcess {
 }
 
 export function launchTerminalProcess(workspaceDir: string, forceFallback = false): TerminalProcess {
-  if (!forceFallback) try { return launchPty(workspaceDir); } catch { /* optional native binding fallback */ }
-  return launchFallback(workspaceDir);
+  if (!forceFallback) {
+    try {
+      const ptyProcess = launchPty(workspaceDir);
+      if (process.env.CROWNFORGE_STARTUP_LOG) {
+        try { fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [terminal] launched mode=pty pid=${ptyProcess.pid}\n`, "utf8"); } catch {}
+      }
+      return ptyProcess;
+    } catch { /* optional native binding fallback */ }
+  }
+  const fallbackProcess = launchFallback(workspaceDir);
+  if (process.env.CROWNFORGE_STARTUP_LOG) {
+    try { fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [terminal] launched mode=fallback pid=${fallbackProcess.pid}\n`, "utf8"); } catch {}
+  }
+  return fallbackProcess;
 }
 
 const terminalSessions = new TerminalSessions({

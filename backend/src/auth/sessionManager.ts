@@ -1,4 +1,5 @@
 import fs from "fs";
+import os from "os";
 import path from "path";
 import crypto from "crypto";
 import { TaskManager } from "../agent/taskManager.js";
@@ -101,8 +102,11 @@ function createSessionSingletons(workspaceDir: string) {
   // orphaned attempt as soon as the workspace becomes active, without waiting
   // for a review-runs UI/API read.
   void Promise.resolve().then(() => reconcileChangeSetReviewRuns(workspaceDir)).catch(() => { /* best-effort startup recovery */ });
-  const warmup = setTimeout(() => warmTypeScriptLanguageService(workspaceDir), 0);
-  warmup.unref?.();
+  const isLegacyWindows = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
+  if (!isLegacyWindows) {
+    const warmup = setTimeout(() => warmTypeScriptLanguageService(workspaceDir), 0);
+    warmup.unref?.();
+  }
   return { taskManager, messageBus, teammateManager };
 }
 

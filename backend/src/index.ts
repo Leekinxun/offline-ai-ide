@@ -205,6 +205,11 @@ wss.on("connection", (ws: WebSocket, req: any, session: UserSession) => {
     sockets.delete(ws);
     if (sockets.size === 0) desktopSockets.delete(session.token);
   });
+  if (process.env.CROWNFORGE_STARTUP_LOG) {
+    try {
+      fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [ws] connected ${url.split("?")[0]}\n`, "utf8");
+    } catch { /* ignore log errors */ }
+  }
   if (url.startsWith("/ws/chat")) {
     handleChatWs(ws, session);
   } else if (url.startsWith("/ws/terminal")) {

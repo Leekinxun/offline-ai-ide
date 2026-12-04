@@ -219,6 +219,10 @@ export const Terminal: React.FC<TerminalProps> = ({
   style,
 }) => {
   const { t } = useI18n();
+  const [hasOpened, setHasOpened] = useState(visible);
+  useEffect(() => {
+    if (visible) setHasOpened(true);
+  }, [visible]);
   const panelRef = useModalDialogFocus<HTMLDivElement>({
     open: visible && drawerMode,
     onClose: onClose || (() => undefined),
@@ -498,7 +502,7 @@ export const Terminal: React.FC<TerminalProps> = ({
         />
       ) : (
         <div className="terminal-viewports-container" role="region" aria-label={t("terminal.session")}>
-          {sessions.map((session) => (
+          {hasOpened && sessions.map((session) => (
             <TerminalInstance
               key={session.id}
               id={session.id}
