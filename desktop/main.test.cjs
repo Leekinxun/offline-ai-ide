@@ -8,7 +8,7 @@ const { test } = require("node:test");
 const origin = "http://127.0.0.1:43210";
 const preview = `${origin}/preview/12345678-abcd-1234-abcd-123456789abc/${"a".repeat(64)}/`;
 
-function fixture() {
+function fixture(options = {}) {
   const handlers = new Map();
   const externalCalls = [];
   const headerListeners = [];
@@ -77,7 +77,14 @@ function fixture() {
     },
     module: { exports: {} },
     __dirname,
-    process: { platform: "linux", env: {}, execPath: "/fixture/electron", stdout: { write() {} }, stderr: { write() {} } },
+    process: {
+      platform: "linux",
+      env: {},
+      execPath: "/fixture/electron",
+      versions: options.versions || {},
+      stdout: { write() {} },
+      stderr: { write() {} },
+    },
     URL, setTimeout, clearTimeout,
   };
   const source = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
@@ -220,4 +227,33 @@ test("Electron host gives each backend a fresh private bootstrap secret without 
     assert.equal(entry.args.join(" ").includes(entry.options.env.CROWNFORGE_DESKTOP_BOOTSTRAP_TOKEN), false);
   }
   for (const secret of secrets) assert.equal(runtime.desktopWebPreferences().additionalArguments.join(" ").includes(secret), false);
+});
+
+test("Electron 22 Win7 runtime attaches bootstrap header when webRequest omits details.frame, while rejecting preview referrers and null frames", () => {
+  const runtime = fixture({ versions: { electron: "22.3.27" } });
+  const window = windowAt(`${origin}/`);
+  runtime.guardWindow(window);
+  runtime.contentsById.set(7, window.webContents);
+  runtime.installBootstrapRequestHeaders();
+  const listener = runtime.headerListeners[0].listener;
+  const request = (details) => {
+    let response;
+    listener({
+      url: `${origin}/api/auth/me`,
+      method: "GET",
+      webContentsId: 7,
+      requestHeaders: { "Content-Type": "application/json" },
+      ...details,
+    }, (value) => { response = value; });
+    return response.requestHeaders;
+  };
+
+  // Electron 22 omits details.frame (undefined) on webRequest callbacks.
+  assert.equal(request({ referrer: `${origin}/` })["X-CrownForge-Desktop-Bootstrap"], "x".repeat(64));
+  assert.equal(request({ referrer: "" })["X-CrownForge-Desktop-Bootstrap"], "x".repeat(64));
+
+  // Preview iframe referrer, explicit frame: null, or untrusted Origin must still be rejected.
+  assert.equal(request({ referrer: preview })["X-CrownForge-Desktop-Bootstrap"], undefined);
+  assert.equal(request({ frame: null, referrer: `${origin}/` })["X-CrownForge-Desktop-Bootstrap"], undefined);
+  assert.equal(request({ referrer: `${origin}/`, requestHeaders: { Origin: "https://outside.example" } })["X-CrownForge-Desktop-Bootstrap"], undefined);
 });

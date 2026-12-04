@@ -227,22 +227,60 @@ async function startBackend(data) {
   }
 }
 
+function isTrustedBootstrapFrame(details, contents) {
+  const mainFrame = contents.mainFrame;
+  const frame = details.frame;
+  if (frame) {
+    const sameMainFrame =
+      frame === mainFrame ||
+      (mainFrame &&
+        Number.isSafeInteger(frame.routingId) &&
+        Number.isSafeInteger(frame.processId) &&
+        frame.routingId === mainFrame.routingId &&
+        frame.processId === mainFrame.processId);
+    return Boolean(sameMainFrame && isTrustedUiUrl(frame.url, backendUrl));
+  }
+  const electronMajor = Number(String((process.versions && process.versions.electron) || "").split(".")[0]) || 0;
+  // Electron 22 (Win7) webRequest details omit details.frame (undefined).
+  // Never admit explicit frame: null (workers/detached frames on newer Electron).
+  if (frame === undefined && electronMajor > 0 && electronMajor < 25) {
+    const referrerOk = !details.referrer || isTrustedUiUrl(details.referrer, backendUrl);
+    const mainFrameOk = !mainFrame || isTrustedUiUrl(mainFrame.url, backendUrl);
+    return Boolean(referrerOk && mainFrameOk);
+  }
+  return false;
+}
+
 function installBootstrapRequestHeaders() {
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["*://*/*"] }, (details, callback) => {
     const headers = { ...details.requestHeaders };
+    let requestOrigin;
     for (const key of Object.keys(headers)) {
-      if (key.toLowerCase() === "x-crownforge-desktop-bootstrap") delete headers[key];
+      const lower = key.toLowerCase();
+      if (lower === "x-crownforge-desktop-bootstrap") delete headers[key];
+      else if (lower === "origin") requestOrigin = headers[key];
     }
     try {
       const url = new URL(details.url);
       const contents = details.webContents || (Number.isSafeInteger(details.webContentsId) ? webContents.fromId(details.webContentsId) : undefined);
-      const frame = details.frame;
-      const trusted = desktopBootstrapToken && details.method === "GET" && url.origin === backendUrl &&
-        url.pathname === "/api/auth/me" && !url.search && !url.hash && !url.username && !url.password &&
-        contents && registeredContents.has(contents) && !contents.isDestroyed() && frame && frame === contents.mainFrame &&
-        isTrustedUiUrl(frame.url, backendUrl) && isTrustedUiUrl(contents.getURL(), backendUrl) &&
-        (details.initiatorOrigin === undefined || details.initiatorOrigin === backendUrl);
-      if (trusted) headers["X-CrownForge-Desktop-Bootstrap"] = desktopBootstrapToken;
+      const isBootstrapTarget = details.method === "GET" && url.origin === backendUrl &&
+        url.pathname === "/api/auth/me" && !url.search && !url.hash && !url.username && !url.password;
+      const originOk = (details.initiatorOrigin === undefined || details.initiatorOrigin === backendUrl) &&
+        (requestOrigin === undefined || requestOrigin === backendUrl);
+      const trusted = Boolean(
+        desktopBootstrapToken && isBootstrapTarget &&
+        contents && registeredContents.has(contents) && !contents.isDestroyed() &&
+        isTrustedBootstrapFrame(details, contents) &&
+        isTrustedUiUrl(contents.getURL(), backendUrl) &&
+        originOk,
+      );
+      if (trusted) {
+        headers["X-CrownForge-Desktop-Bootstrap"] = desktopBootstrapToken;
+      } else if (isBootstrapTarget) {
+        appendStartupLog(
+          `[auth:bootstrap-skipped] hasToken=${Boolean(desktopBootstrapToken)} hasContents=${Boolean(contents)} registered=${Boolean(contents && registeredContents.has(contents))} hasFrame=${details.frame !== undefined} frameNull=${details.frame === null} originOk=${originOk} url=${contents ? contents.getURL() : "none"}`,
+        );
+      }
     } catch { /* Malformed or untrusted requests never receive host authority. */ }
     callback({ requestHeaders: headers });
   });
