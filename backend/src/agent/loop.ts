@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { WebSocket } from "ws";
-import { config, resolveEffectiveProviderId, resolveModelEndpoint, resolveModelInputCapabilities, resolveModelSampling } from "../config.js";
+import { config, resolveEffectiveProviderId, resolveModelEndpoint, resolveModelInputCapabilities, resolveModelReasoning, resolveModelSampling } from "../config.js";
 import {
   OpenAIMessage,
   type OpenAIInputPart,
@@ -25,6 +26,7 @@ import {
   boundCompactedMessagesToBudget,
   persistTranscript,
   type ContextCompactionPreview,
+  ContextTokenCalibrator,
   estimateMessageTokens,
   microcompactMessages,
 } from "./context.js";
@@ -708,15 +710,19 @@ export async function runAgentLoop(
     });
   };
 
+  const tokenCalibrator = new ContextTokenCalibrator();
+
   const emitContextState = (
     status: "ready" | "compacting" | "warning",
     message?: string
   ) => {
+    const estimate = tokenCalibrator.estimateHistoryTokens(messages);
     emit({
       type: "context_state",
       requestId: currentRequestId,
-      estimatedTokens: estimateMessageTokens(messages),
+      estimatedTokens: estimate.tokens,
       estimatedTokensAfter: lastCompactionPreview?.estimatedTokensAfter,
+      estimationSource: estimate.source,
       threshold: config.contextCompactThreshold,
       status,
       compactionCount,
@@ -733,7 +739,9 @@ export async function runAgentLoop(
 
   const compactContextIfNeeded = async (force = false, requestedTarget?: number) => {
     const preferences = activePreferences();
-    const before = estimateMessageTokens(messages);
+    const calibratedBefore = tokenCalibrator.estimateHistoryTokens(messages);
+    const before = calibratedBefore.tokens;
+    const beforeHeuristic = estimateMessageTokens(messages);
     const baseTarget = requestedTarget ?? contextRequestBudget({
       threshold: config.contextCompactThreshold,
       systemPrompt: lastSystemPrompt || buildSystemPromptBundle(session.workspaceDir, todoManager.render(), { readOnlyWorkspace, mode }).text,
@@ -752,7 +760,8 @@ export async function runAgentLoop(
     compactionAttempts += 1;
     const attemptId = `${currentRequestId}:compaction:${compactionAttempts}`;
     messages = microcompactMessages(messages, 3, transcriptPath);
-    const locallyReduced = estimateMessageTokens(messages);
+    tokenCalibrator.invalidateAnchor();
+    const locallyReduced = tokenCalibrator.estimateHistoryTokens(messages).tokens;
     if (!force && locallyReduced <= target) {
       lastCompactionPreview = undefined;
       await recordRunEvent({ kind: "context_compacted", label: "Tool evidence compacted", detail: JSON.stringify({ strategy: "tool_evidence", estimatedTokensBefore: before, estimatedTokensAfter: locallyReduced, target, transcriptPath }) }, { estimatedTokensPeak: Math.max(control?.runRecorder?.snapshot().metrics.estimatedTokensPeak || 0, before) });
@@ -761,6 +770,7 @@ export async function runAgentLoop(
     }
     const controlled = applyConversationControls(messages, preferences.excludes);
     messages = controlled.messages;
+    tokenCalibrator.invalidateAnchor();
     emitContextState("compacting");
     try {
       await runAgentHooks("beforeCompaction", { agentId: agentProfile.id, runId: control?.runRecorder?.runId, conversationId: control?.conversationId, requestId: currentRequestId, metadata: { force, estimatedTokens: before, target } });
@@ -781,10 +791,12 @@ export async function runAgentLoop(
         },
         onContextManifest: handleContextManifestState,
       });
-      const after = estimateMessageTokens(result.messages);
-      if (after > target || after >= before) throw new Error("Context summary made no useful budget progress");
+      const afterHeuristic = estimateMessageTokens(result.messages);
+      const after = tokenCalibrator.estimateHistoryTokens(result.messages).tokens;
+      if (afterHeuristic > target || (after >= before && afterHeuristic >= beforeHeuristic)) throw new Error("Context summary made no useful budget progress");
       messages = result.messages;
-      const acceptedPreview = { ...result.preview, estimatedTokensBefore: before };
+      tokenCalibrator.invalidateAnchor();
+      const acceptedPreview = { ...result.preview, estimatedTokensBefore: before, estimatedTokensAfter: after };
       await runAgentHooks("afterCompaction", { agentId: agentProfile.id, runId: control?.runRecorder?.runId, conversationId: control?.conversationId, requestId: currentRequestId, output: acceptedPreview });
       compactionCount += 1;
       lastCompactedAt = Date.now();
@@ -797,14 +809,16 @@ export async function runAgentLoop(
       await runAgentHooks("afterCompaction", { agentId: agentProfile.id, runId: control?.runRecorder?.runId, conversationId: control?.conversationId, requestId: currentRequestId, error: reason });
       try {
         messages = boundCompactedMessagesToBudget({ transcriptPath, summary: "Summary generation failed. Continue only from the protected user instructions and retained observed tool evidence; no progress is implied.", tail: messages, protectedUserMessages: protectedUserInstructions(), maxEstimatedTokensAfter: target });
-        const after = estimateMessageTokens(messages);
-        if (after > target || after >= before) throw new Error("Protected context cannot fit the request budget without useful reduction");
+        tokenCalibrator.invalidateAnchor();
+        const afterHeuristic = estimateMessageTokens(messages);
+        const after = tokenCalibrator.estimateHistoryTokens(messages).tokens;
+        if (afterHeuristic > target || (after >= before && afterHeuristic >= beforeHeuristic)) throw new Error("Protected context cannot fit the request budget without useful reduction");
         lastCompactionPreview = undefined;
         await control?.runRecorder?.recordExecutionFact({ kind: "compaction", attemptId, outcome: "fallback_trim", tokensBefore: before, tokensAfter: after });
         await recordRunEvent({ kind: "context_compacted", label: "Context summary failed; bounded evidence fallback", isError: true, detail: JSON.stringify({ reason, transcriptPath, estimatedTokensBefore: before, estimatedTokensAfter: after, target, strategy: "fallback_trim" }) }, { estimatedTokensPeak: Math.max(control?.runRecorder?.snapshot().metrics.estimatedTokensPeak || 0, before) });
         emitContextState("warning", `Context summary failed; retained bounded user instructions and tool evidence (${reason}).`);
       } catch (fallbackError) {
-        await control?.runRecorder?.recordExecutionFact({ kind: "compaction", attemptId, outcome: "failed", tokensBefore: before, tokensAfter: estimateMessageTokens(messages) });
+        await control?.runRecorder?.recordExecutionFact({ kind: "compaction", attemptId, outcome: "failed", tokensBefore: before, tokensAfter: tokenCalibrator.estimateHistoryTokens(messages).tokens });
         await recordRunEvent({ kind: "error", label: "Context budget cannot safely preserve user instructions", isError: true, detail: JSON.stringify({ reason, transcriptPath, target }) });
         emitContextState("warning", "Context budget cannot preserve the protected user instructions. The run requires attention.");
         throw fallbackError;
@@ -1020,11 +1034,21 @@ export async function runAgentLoop(
           isolation: JSON.stringify({ session: session.isolated ? "managed_worktree" : "workspace", sandbox: effectiveAgentPolicy.sandbox }),
           tools: availableTools.map((tool) => tool.function.name),
         });
+        const effectiveProviderId = resolveEffectiveProviderId(modelEndpoint.apiProtocol, agentProfile.providerId);
+        const promptCacheKey = createHash("sha256")
+          .update(`${session.workspaceDir}\0${control?.conversationId || "ephemeral"}\0${modelName}`)
+          .digest("hex")
+          .slice(0, 32);
+        const configuredReasoning = effectiveProviderId === "openai-responses"
+          ? resolveModelReasoning(modelName)
+          : undefined;
         processed = await processModelTurn({
           apiUrl: modelEndpoint.apiUrl,
           apiKey: modelEndpoint.apiKey,
           model: modelName,
-          providerId: resolveEffectiveProviderId(modelEndpoint.apiProtocol, agentProfile.providerId),
+          providerId: effectiveProviderId,
+          promptCacheKey,
+          ...(configuredReasoning ? { reasoning: configuredReasoning } : {}),
           systemPrompt,
           messages: preparedContext.providerMessages,
           tools: availableTools,
@@ -1131,6 +1155,20 @@ export async function runAgentLoop(
         typeof usage.prompt_tokens === "number"
           ? Math.max(0, usage.prompt_tokens)
           : estimateMessageTokens(messages);
+      if (processed.usage.provenance === "provider_reported" && typeof usage.prompt_tokens === "number" && usage.prompt_tokens > 0) {
+        const requestEstimate = estimateModelRequest({
+          systemPrompt,
+          messages: preparedContext.providerMessages,
+          tools: availableTools,
+          maxOutputTokens: 0,
+        });
+        tokenCalibrator.observe({
+          actualPromptTokens: usage.prompt_tokens,
+          heuristicTotalInputTokens: requestEstimate.inputTokens,
+          heuristicHistoryTokens: estimateMessageTokens(messages),
+          messageCount: messages.length,
+        });
+      }
       const completionTokens =
         typeof usage.completion_tokens === "number"
           ? Math.max(0, usage.completion_tokens)
@@ -1401,8 +1439,26 @@ export async function runAgentLoop(
           } else if (shouldExecute && handler) {
             try {
               if (toolCall.function.name === "process_start") startedProcessVersions = validation?.fileVersions(validationChangedFiles()) || validationFileVersions(session.workspaceDir, validationChangedFiles());
+              let streamedToolBytes = 0;
+              const MAX_LIVE_TOOL_STREAM_CHARS = 65_536;
+              const onToolOutput = toolCall.function.name === "bash"
+                ? (chunk: string) => {
+                    if (!chunk || streamedToolBytes >= MAX_LIVE_TOOL_STREAM_CHARS) return;
+                    const remaining = MAX_LIVE_TOOL_STREAM_CHARS - streamedToolBytes;
+                    const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+                    streamedToolBytes += slice.length;
+                    emit({
+                      type: "tool_output",
+                      requestId: currentRequestId,
+                      toolCallId: toolCall.id,
+                      name: toolCall.function.name,
+                      content: slice,
+                    });
+                  }
+                : undefined;
               const execution = await handler(args, {
                 ...toolCtx,
+                onToolOutput,
                 delegatedTools: availableTools,
                 getDelegatedTools: async () => {
                   const discovery = !readOnlyWorkspace && !control?.executionPlan

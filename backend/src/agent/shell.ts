@@ -27,6 +27,7 @@ export interface WorkspaceCommandOptions {
   /** Effective admin/profile/workspace sandbox grant for this agent run. */
   filesystem?: WorkspaceFilesystemGrant;
   networkExecutionGrant?: NetworkExecutionGrant;
+  onOutputChunk?: (chunk: string) => void;
 }
 
 /** Read-only commands share the policy parser and never enter a shell. */
@@ -35,7 +36,8 @@ export async function runInspectionCommand(
   cwd: string,
   signal?: AbortSignal,
   filesystem?: WorkspaceFilesystemGrant,
-  trustedExecutable?: string
+  trustedExecutable?: string,
+  onOutputChunk?: (chunk: string) => void
 ): Promise<string> {
   const policy = evaluateInspectionCommand(command, (candidate) => {
     try {
@@ -68,22 +70,29 @@ export async function runInspectionCommand(
     resourceLimitMode: "posix-shell",
     networkMode: "deny",
     filesystem: { workspaceDir: cwd, readPaths: filesystem?.readPaths || ["."], writePaths: [] },
+    onOutputChunk,
   });
 }
 
 /** Auto-approved queries always run as argv with read-only workspace mounts. */
-export async function runReadOnlyShellCommand(command: string, cwd: string, signal?: AbortSignal, filesystem?: WorkspaceFilesystemGrant): Promise<string> {
+export async function runReadOnlyShellCommand(
+  command: string,
+  cwd: string,
+  signal?: AbortSignal,
+  filesystem?: WorkspaceFilesystemGrant,
+  onOutputChunk?: (chunk: string) => void
+): Promise<string> {
   const plan = planReadOnlyShell(command);
   if (!plan) return "Error: Command is not a supported read-only query";
   // The WSL helper resolves these names against root-owned Linux system tools.
   const executable = process.platform === "win32" ? plan.executableName : resolveReadOnlyExecutable(plan, cwd);
   if (!executable) return `Error: A trusted system executable is unavailable for the read-only query: ${plan.executableName}`;
   const grants = { workspaceDir: cwd, readPaths: filesystem?.readPaths || ["."], writePaths: [] };
-  if (plan.kind === "inspection") return runInspectionCommand(command, cwd, signal, grants, executable);
+  if (plan.kind === "inspection") return runInspectionCommand(command, cwd, signal, grants, executable, onOutputChunk);
   const invocation = usesNativeWindowsAgent() ? windowsInspectionInvocation(plan.executableName, plan.args, cwd) : { executable, args: plan.args };
   return runWorkspaceProcess({ ...invocation, cwd, signal,
     limits: { wallTimeMs: 30_000, ...defaultAgentShellLimits() }, resourceLimitMode: "posix-shell",
-    networkMode: "deny", filesystem: grants });
+    networkMode: "deny", filesystem: grants, onOutputChunk });
 }
 
 /**
@@ -125,6 +134,7 @@ export async function runWorkspaceCommand(
       resourceLimitMode: "posix-shell",
       networkMode,
       filesystem: options.filesystem || { workspaceDir: cwd, readPaths: ["."], writePaths: ["."] },
+      onOutputChunk: options.onOutputChunk,
     });
   }
   return runWorkspaceProcess({
@@ -138,6 +148,7 @@ export async function runWorkspaceCommand(
     resourceLimitMode: "posix-shell",
     networkMode,
     filesystem: options.filesystem || { workspaceDir: cwd, readPaths: ["."], writePaths: ["."] },
+    onOutputChunk: options.onOutputChunk,
   });
 }
 

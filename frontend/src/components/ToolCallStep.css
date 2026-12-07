@@ -135,3 +135,28 @@
 .tool-call-result.error pre {
   color: var(--danger);
 }
+
+.tool-call-live-output {
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-light);
+  background: var(--bg-primary);
+}
+
+.tool-call-live-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.tool-call-live-output pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-secondary);
+  max-height: 160px;
+  overflow-y: auto;
+}

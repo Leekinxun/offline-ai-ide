@@ -20,6 +20,7 @@ import {
   getLlmSettings,
   resolveEffectiveProviderId,
   resolveModelEndpoint,
+  resolveModelReasoning,
   updateLlmSettings,
 } from "../config.js";
 
@@ -168,10 +169,13 @@ test("Anthropic Messages API builds alternating messages, tool_use/tool_result b
     ],
   });
 
-  assert.equal(body.system, "System rule.");
+  assert.deepEqual(body.system, [
+    { type: "text", text: "System rule.", cache_control: { type: "ephemeral" } },
+  ]);
   assert.equal(body.max_tokens, 2048);
   assert.equal((body.tools as Array<Record<string, unknown>>)[0].name, "read_file");
   assert.ok((body.tools as Array<Record<string, unknown>>)[0].input_schema);
+  assert.deepEqual((body.tools as Array<Record<string, unknown>>)[0].cache_control, { type: "ephemeral" });
   const msgs = body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
   // Consecutive user messages merged to satisfy Anthropic strict alternation.
   assert.equal(msgs.length, 3);
@@ -181,6 +185,30 @@ test("Anthropic Messages API builds alternating messages, tool_use/tool_result b
   assert.equal(msgs[1].content[1].type, "tool_use");
   assert.equal(msgs[2].role, "user");
   assert.equal(msgs[2].content[0].type, "tool_result");
+  assert.deepEqual(msgs[2].content[0].cache_control, { type: "ephemeral" });
+
+  // Disabling promptCaching emits plain system string without cache_control breakpoints.
+  const uncachedBody = buildAnthropicRequestBody({
+    apiUrl: "https://api.anthropic.com/v1",
+    model: "claude-sonnet-4-5",
+    systemPrompt: "System rule.",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "read_file",
+          description: "Read a file",
+          parameters: { type: "object", properties: { path: { type: "string" } } },
+        },
+      },
+    ],
+    maxTokens: 512,
+    promptCaching: false,
+  });
+  assert.equal(uncachedBody.system, "System rule.");
+  assert.equal((uncachedBody.tools as Array<Record<string, unknown>>)[0].cache_control, undefined);
+  assert.equal(((uncachedBody.messages as Array<{ content: Array<Record<string, unknown>> }>)[0].content[0]).cache_control, undefined);
 
   const deltas: string[] = [];
   const reasoning: string[] = [];
@@ -209,7 +237,13 @@ test("Anthropic Messages API builds alternating messages, tool_use/tool_result b
     type: "function",
     function: { name: "read_file", arguments: '{"path":"c.ts"}' },
   });
-  assert.deepEqual(parsed.usage, { prompt_tokens: 15, completion_tokens: 14, total_tokens: 29 });
+  assert.deepEqual(parsed.usage, {
+    prompt_tokens: 15,
+    completion_tokens: 14,
+    total_tokens: 29,
+    prompt_cache_hit_tokens: 5,
+    prompt_tokens_details: { cached_tokens: 5 },
+  });
 });
 
 test("Anthropic Messages API posts to /messages with x-api-key and anthropic-version headers", async (t) => {
@@ -338,4 +372,142 @@ test("processModelTurn routes to openai-responses and anthropic-messages via pro
     "https://api.openai.com/v1/responses",
     "https://api.anthropic.com/v1/messages",
   ]);
+});
+
+test("OpenAI Responses API sends prompt_cache_key & reasoning, parses cached/reasoning tokens, and downgrades on 400", async (t) => {
+  const body = buildResponsesRequestBody({
+    apiUrl: "https://api.openai.com/v1",
+    model: "gpt-5",
+    systemPrompt: "Be concise.",
+    messages: [{ role: "user", content: "Solve it" }],
+    maxTokens: 1024,
+    promptCacheKey: "ws-conv-hash-123",
+    reasoning: { effort: "high", summary: "concise" },
+  });
+  assert.equal(body.prompt_cache_key, "ws-conv-hash-123");
+  assert.deepEqual(body.reasoning, { effort: "high", summary: "concise" });
+
+  const jsonResp = Response.json({
+    status: "completed",
+    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }],
+    usage: {
+      input_tokens: 120,
+      output_tokens: 40,
+      total_tokens: 160,
+      input_tokens_details: { cached_tokens: 80 },
+      output_tokens_details: { reasoning_tokens: 25 },
+    },
+  });
+  const parsed = await readOpenAIResponsesResponse(jsonResp);
+  assert.deepEqual(parsed.usage, {
+    prompt_tokens: 120,
+    completion_tokens: 40,
+    total_tokens: 160,
+    prompt_cache_hit_tokens: 80,
+    prompt_tokens_details: { cached_tokens: 80 },
+    completion_tokens_details: { reasoning_tokens: 25 },
+  });
+
+  // Verify 400 downgrade for proxies that reject prompt_cache_key or cache_control.
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "crewforge-downgrade-"));
+  const originalFetch = globalThis.fetch;
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const reqBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    capturedBodies.push(reqBody);
+    if (url.endsWith("/responses") && "prompt_cache_key" in reqBody) {
+      return new Response('{"error":"Unknown parameter: prompt_cache_key"}', { status: 400 });
+    }
+    if (url.endsWith("/responses")) {
+      return Response.json({
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok-responses" }] }],
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      });
+    }
+    if (url.endsWith("/messages") && Array.isArray(reqBody.system)) {
+      return new Response('{"error":"Unsupported field: cache_control"}', { status: 400 });
+    }
+    return Response.json({
+      content: [{ type: "text", text: "ok-anthropic" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 2 },
+    });
+  };
+  const previous = getLlmSettings();
+  const previousSettingsPath = config.appSettingsPath;
+  config.appSettingsPath = path.join(workspace, "app-settings.json");
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    updateLlmSettings({
+      vllmApiUrl: previous.vllmApiUrl,
+      vllmApiKey: previous.vllmApiKey,
+      apiProtocol: previous.apiProtocol,
+      modelName: previous.modelName,
+      models: previous.models,
+      maxTokens: previous.maxTokens,
+      maxAgentIterations: previous.maxAgentIterations,
+      systemPrompt: previous.systemPrompt,
+      reasoningEffort: previous.reasoningEffort ?? null,
+      reasoningSummary: previous.reasoningSummary ?? null,
+    });
+    config.appSettingsPath = previousSettingsPath;
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+
+  const rResp = await processModelTurn({
+    apiUrl: "https://proxy.example/v1",
+    apiKey: "sk-test",
+    model: "gpt-5",
+    providerId: "openai-responses",
+    promptCacheKey: "key-abc",
+    reasoning: { effort: "medium", summary: "auto" },
+    messages: [{ role: "user", content: "hi" }],
+    fallbackMaxOutputTokens: 256,
+    maxOutputTokens: 256,
+    contextAudit: { storeWorkspaceDir: workspace, scope: { kind: "workspace", scopeId: "workspace" }, purpose: "agent_turn", agentId: "code" },
+  });
+  assert.equal(rResp.response.choices[0].message.content, "ok-responses");
+  assert.equal(capturedBodies[0].prompt_cache_key, "key-abc");
+  assert.equal(capturedBodies[1].prompt_cache_key, undefined);
+  assert.deepEqual(capturedBodies[1].reasoning, { effort: "medium", summary: "auto" });
+
+  const rAnt = await processModelTurn({
+    apiUrl: "https://proxy.example/v1",
+    apiKey: "sk-ant",
+    model: "claude-sonnet-4-5",
+    providerId: "anthropic-messages",
+    systemPrompt: "Sys",
+    messages: [{ role: "user", content: "hi" }],
+    fallbackMaxOutputTokens: 256,
+    maxOutputTokens: 256,
+    contextAudit: { storeWorkspaceDir: workspace, scope: { kind: "workspace", scopeId: "workspace" }, purpose: "agent_turn", agentId: "code" },
+  });
+  assert.equal(rAnt.response.choices[0].message.content, "ok-anthropic");
+  assert.ok(Array.isArray(capturedBodies[2].system));
+  assert.equal(capturedBodies[3].system, "Sys");
+
+  // Config persists reasoningEffort & reasoningSummary per default & additional models.
+  updateLlmSettings({
+    vllmApiUrl: "https://api.openai.com/v1",
+    vllmApiKey: "sk-oai",
+    apiProtocol: "openai-responses",
+    modelName: "gpt-5",
+    reasoningEffort: "high",
+    reasoningSummary: "concise",
+    models: [
+      {
+        modelName: "o4-mini",
+        apiUrl: "https://api.openai.com/v1",
+        apiKey: "sk-oai",
+        apiProtocol: "openai-responses",
+        reasoningEffort: "low",
+      },
+    ],
+    maxTokens: 1024,
+    maxAgentIterations: 10,
+  });
+  assert.deepEqual(resolveModelReasoning("gpt-5"), { effort: "high", summary: "concise" });
+  assert.deepEqual(resolveModelReasoning("o4-mini"), { effort: "low" });
 });

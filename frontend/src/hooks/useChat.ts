@@ -844,18 +844,49 @@ export function useChat(
           }));
           break;
 
+        case "tool_output":
+          updateAssistantByRequestId(data.requestId, (msg) => {
+            const existing = (msg.toolCalls || []).find((step) => step.toolCallId === data.toolCallId);
+            const combined = `${existing?.streamingOutput || ""}${typeof data.content === "string" ? data.content : ""}`;
+            const bounded = combined.length > 16_384 ? combined.slice(-16_384) : combined;
+            return {
+              ...msg,
+              toolCalls: [
+                ...(msg.toolCalls || []).filter((step) => step.toolCallId !== data.toolCallId),
+                {
+                  ...(existing || { toolCallId: data.toolCallId, name: data.name, input: {} }),
+                  streamingOutput: bounded,
+                },
+              ],
+              activity: { phase: "tool", toolCallId: data.toolCallId, updatedAt: Date.now() },
+            };
+          });
+          break;
+
         case "tool_result":
           setPendingApprovals((previous) =>
             previous.filter((item) => item.toolCallId !== data.toolCallId)
           );
-          updateAssistantByRequestId(data.requestId, (msg) => ({
-            ...msg,
-            toolCalls: [
-              ...(msg.toolCalls || []).filter((step) => step.toolCallId !== data.toolCallId),
-              { ...(msg.toolCalls || []).find((step) => step.toolCallId === data.toolCallId), toolCallId: data.toolCallId, name: data.name, input: (msg.toolCalls || []).find((step) => step.toolCallId === data.toolCallId)?.input || {}, result: data.result, isError: data.isError, fileUpdate: data.fileUpdate },
-            ],
-            activity: { phase: "tool", toolCallId: data.toolCallId, updatedAt: Date.now() },
-          }));
+          updateAssistantByRequestId(data.requestId, (msg) => {
+            const existing = (msg.toolCalls || []).find((step) => step.toolCallId === data.toolCallId);
+            return {
+              ...msg,
+              toolCalls: [
+                ...(msg.toolCalls || []).filter((step) => step.toolCallId !== data.toolCallId),
+                {
+                  ...existing,
+                  toolCallId: data.toolCallId,
+                  name: data.name,
+                  input: existing?.input || {},
+                  streamingOutput: undefined,
+                  result: data.result,
+                  isError: data.isError,
+                  fileUpdate: data.fileUpdate,
+                },
+              ],
+              activity: { phase: "tool", toolCallId: data.toolCallId, updatedAt: Date.now() },
+            };
+          });
           if (data.fileUpdate && !data.isError) {
             onFileUpdateRef.current?.(data.fileUpdate);
           }

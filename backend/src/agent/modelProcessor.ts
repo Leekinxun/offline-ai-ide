@@ -21,7 +21,9 @@ export interface ModelProcessorOptions extends ModelSamplingOptions {
   fallbackMaxOutputTokens: number; maxOutputTokens?: number; signal?: AbortSignal; maxAttempts?: number; retryBaseDelayMs?: number;
   onContentDelta?: (delta: string) => void; onReasoningDelta?: (delta: string) => void; onRetry?: (event: ModelRetryEvent) => void; onProviderState?: (event: ProviderStateEvent) => Promise<void> | void;
   hookContext?: AgentHookContext; contextAudit: ContextAuditOptions; onContextManifest?: (state: ContextManifestState) => Promise<void> | void;
-  role?: ModelRole; requiredCapabilities?: ModelFeature[]; structuredOutput?: boolean; reasoning?: { effort?: "low" | "medium" | "high"; budgetTokens?: number };
+  role?: ModelRole; requiredCapabilities?: ModelFeature[]; structuredOutput?: boolean;
+  promptCacheKey?: string; promptCaching?: boolean;
+  reasoning?: { effort?: "low" | "medium" | "high"; summary?: "auto" | "concise" | "detailed"; budgetTokens?: number };
   executionContract?: ProviderExecutionContract; fallbacks?: ModelFallbackCandidate[];
   pricing?: { inputPerMillionUsd: number; outputPerMillionUsd: number }; budgetScopes?: BudgetScope[];
 }
@@ -66,6 +68,8 @@ export async function processModelTurn(options: ModelProcessorOptions): Promise<
     try { await notifyManifest(); } catch (error) { contextManifest = updateContextManifest(options.contextAudit.storeWorkspaceDir, contextManifest.manifestId, (manifest) => { manifest.status = "failed"; manifest.errorCode = "manifest_observer"; }); throw error; }
     governor ||= new ModelBudgetGovernor(options.contextAudit.storeWorkspaceDir);
     let includeStreamUsage = capabilities.supports.usage_reporting === true;
+    let enablePromptCaching = options.promptCaching ?? true;
+    let activePromptCacheKey = options.promptCacheKey;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       totalAttempts += 1; let emittedDelta = false;
       if (options.signal?.aborted) { contextManifest = updateContextManifest(options.contextAudit.storeWorkspaceDir, contextManifest.manifestId, (manifest) => { manifest.status = "aborted"; manifest.errorCode = "aborted"; }); await notifyManifest(); await state(options, { state: "cancelled", providerId: candidate.providerId, modelName: candidate.model, candidateIndex, attempt }); options.signal.throwIfAborted(); }
@@ -75,11 +79,21 @@ export async function processModelTurn(options: ModelProcessorOptions): Promise<
       try {
         contextManifest = startContextManifestAttempt(options.contextAudit.storeWorkspaceDir, contextManifest.manifestId, totalAttempts); await notifyManifest(); await state(options, { state: "attempt_started", providerId: candidate.providerId, modelName: candidate.model, candidateIndex, attempt });
         await runAgentHooks("beforeModelRequest", { agentId: options.hookContext?.agentId || "agent", ...options.hookContext, providerId: candidate.providerId, modelName: candidate.model, metadata: { ...(options.hookContext?.metadata || {}), attempt, candidateIndex } });
-        const response = await adapter.createChatCompletion({ apiUrl: candidate.apiUrl, apiKey: candidate.apiKey, model: candidate.model, systemPrompt: safeRequest.systemPrompt, messages: safeRequest.messages, attachmentWorkspaceDir: options.contextAudit.storeWorkspaceDir, tools: safeRequest.tools, maxTokens: maxOutputTokens, temperature: candidate.sampling?.temperature, topP: candidate.sampling?.topP, frequencyPenalty: candidate.sampling?.frequencyPenalty, presencePenalty: candidate.sampling?.presencePenalty, stream: true, includeUsage: includeStreamUsage, signal: requestSignal, structuredOutput: options.structuredOutput, reasoning: options.reasoning });
+        const response = await adapter.createChatCompletion({ apiUrl: candidate.apiUrl, apiKey: candidate.apiKey, model: candidate.model, systemPrompt: safeRequest.systemPrompt, messages: safeRequest.messages, attachmentWorkspaceDir: options.contextAudit.storeWorkspaceDir, tools: safeRequest.tools, maxTokens: maxOutputTokens, temperature: candidate.sampling?.temperature, topP: candidate.sampling?.topP, frequencyPenalty: candidate.sampling?.frequencyPenalty, presencePenalty: candidate.sampling?.presencePenalty, stream: true, includeUsage: includeStreamUsage, promptCacheKey: activePromptCacheKey, promptCaching: enablePromptCaching, signal: requestSignal, structuredOutput: options.structuredOutput, reasoning: options.reasoning });
         if (!response.ok) {
           const body = await response.text();
           if (includeStreamUsage && (response.status === 400 || response.status === 422) && /stream_options|include_usage/i.test(body)) {
             includeStreamUsage = false;
+            attempt -= 1;
+            continue;
+          }
+          if (enablePromptCaching && (response.status === 400 || response.status === 422) && /cache_control/i.test(body)) {
+            enablePromptCaching = false;
+            attempt -= 1;
+            continue;
+          }
+          if (activePromptCacheKey && (response.status === 400 || response.status === 422) && /prompt_cache_key/i.test(body)) {
+            activePromptCacheKey = undefined;
             attempt -= 1;
             continue;
           }

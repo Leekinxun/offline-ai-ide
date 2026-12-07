@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import { config } from "../config.js";
 import type { AgentMode, WsServerMessage } from "../agent/types.js";
 import { isSameOrDescendantPath, sessionManager, type UserSession } from "../auth/sessionManager.js";
 import { ToolApprovalSession, clearToolApprovalGrants, createToolApprovalGrants, type ToolApprovalGrants, type ToolApprovalDecision, type ToolApprovalRequestEvent } from "../agent/toolApproval.js";
@@ -420,9 +421,60 @@ export class ActiveChatRun {
   }
 }
 
+export class RunQuotaExceededError extends Error {
+  readonly scope: "global" | "user";
+  readonly activeCount: number;
+  readonly limit: number;
+
+  constructor(scope: "global" | "user", activeCount: number, limit: number) {
+    const message = scope === "global"
+      ? `Server is busy: ${activeCount}/${limit} concurrent AI runs are currently active. Please wait for a run to finish and try again.`
+      : `You already have ${activeCount}/${limit} active AI runs. Stop or wait for an active run to finish before starting another.`;
+    super(message);
+    this.name = "RunQuotaExceededError";
+    this.scope = scope;
+    this.activeCount = activeCount;
+    this.limit = limit;
+  }
+}
+
+export function getConcurrencySnapshot(): {
+  activeRunsGlobal: number;
+  maxConcurrentRunsGlobal: number;
+  maxConcurrentRunsPerUser: number;
+  activeRunsByUser: Record<string, number>;
+} {
+  const activeRunsByUser: Record<string, number> = {};
+  for (const run of runs.values()) {
+    activeRunsByUser[run.ownerUsername] = (activeRunsByUser[run.ownerUsername] || 0) + 1;
+  }
+  return {
+    activeRunsGlobal: runs.size,
+    maxConcurrentRunsGlobal: Math.max(1, config.maxConcurrentRunsGlobal),
+    maxConcurrentRunsPerUser: Math.max(1, config.maxConcurrentRunsPerUser),
+    activeRunsByUser,
+  };
+}
+
+export function assertConcurrencyQuota(username: string): void {
+  const globalLimit = Math.max(1, config.maxConcurrentRunsGlobal);
+  if (runs.size >= globalLimit) {
+    throw new RunQuotaExceededError("global", runs.size, globalLimit);
+  }
+  const perUserLimit = Math.max(1, config.maxConcurrentRunsPerUser);
+  let userActive = 0;
+  for (const run of runs.values()) {
+    if (run.ownerUsername === username) userActive += 1;
+  }
+  if (userActive >= perUserLimit) {
+    throw new RunQuotaExceededError("user", userActive, perUserLimit);
+  }
+}
+
 export function createActiveRun(input: ConstructorParameters<typeof ActiveChatRun>[0]): ActiveChatRun {
   const runKey = key(input.session.workspaceDir, input.recorder.conversationId);
   if (runs.has(runKey)) throw new Error("An AI run is already active in this conversation");
+  assertConcurrencyQuota(input.session.username);
   assertPrimaryWriteAvailable(input.session.workspaceDir, input.recorder.conversationId, input.recorder.snapshot().mode);
   const run = new ActiveChatRun(input);
   runs.set(runKey, run);

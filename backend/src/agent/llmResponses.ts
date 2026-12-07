@@ -125,6 +125,17 @@ export function buildResponsesRequestBody(
   if (typeof options.stream === "boolean") {
     body.stream = options.stream;
   }
+  if (options.promptCacheKey && options.promptCacheKey.trim()) {
+    body.prompt_cache_key = options.promptCacheKey.trim();
+  }
+  if (options.reasoning) {
+    const reasoning: Record<string, unknown> = {};
+    if (options.reasoning.effort) reasoning.effort = options.reasoning.effort;
+    if (options.reasoning.summary) reasoning.summary = options.reasoning.summary;
+    if (Object.keys(reasoning).length > 0) {
+      body.reasoning = reasoning;
+    }
+  }
   if (options.tools?.length) {
     body.tools = options.tools.map((tool) => ({
       type: "function",
@@ -166,6 +177,10 @@ function mapResponsesUsage(raw: unknown): OpenAIResponse["usage"] | undefined {
   const output = typeof u.output_tokens === "number" ? u.output_tokens : undefined;
   const total = typeof u.total_tokens === "number" ? u.total_tokens : undefined;
   if (input === undefined && output === undefined && total === undefined) return undefined;
+  const inputDetails = u.input_tokens_details as Record<string, unknown> | undefined;
+  const cachedTokens = typeof inputDetails?.cached_tokens === "number" ? inputDetails.cached_tokens : undefined;
+  const outputDetails = u.output_tokens_details as Record<string, unknown> | undefined;
+  const reasoningTokens = typeof outputDetails?.reasoning_tokens === "number" ? outputDetails.reasoning_tokens : undefined;
   return {
     ...(input !== undefined ? { prompt_tokens: input } : {}),
     ...(output !== undefined ? { completion_tokens: output } : {}),
@@ -174,6 +189,15 @@ function mapResponsesUsage(raw: unknown): OpenAIResponse["usage"] | undefined {
       : input !== undefined && output !== undefined
         ? { total_tokens: input + output }
         : {}),
+    ...(typeof cachedTokens === "number" && cachedTokens > 0
+      ? {
+          prompt_cache_hit_tokens: cachedTokens,
+          prompt_tokens_details: { cached_tokens: cachedTokens },
+        }
+      : {}),
+    ...(typeof reasoningTokens === "number" && reasoningTokens > 0
+      ? { completion_tokens_details: { reasoning_tokens: reasoningTokens } }
+      : {}),
   };
 }
 

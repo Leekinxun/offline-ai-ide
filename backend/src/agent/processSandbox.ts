@@ -2,8 +2,10 @@ import childProcess, { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { redactSecrets } from "./secretRedaction.js";
 import { BoundedOutputBuffer } from "./outputTruncation.js";
+import { config } from "../config.js";
 import { INTERNAL_NODE_RUNTIME, macosNodeRuntimeFrameworks, nodeRuntimeEnvironment } from "../utils/nodeRuntime.js";
 import { prepareWslWorkspaceProcess } from "./wslExecution.js";
 import {
@@ -43,6 +45,8 @@ export interface WorkspaceProcessOptions {
   filesystem?: WorkspaceFilesystemGrant;
   /** Server-owned fixed Node runtime authority; identity cannot be supplied over HTTP or model JSON. */
   internalNodeRuntime?: typeof INTERNAL_NODE_RUNTIME;
+  /** Optional throttled, secret-redacted incremental stdout/stderr stream for live UI preview. */
+  onOutputChunk?: (chunk: string) => void;
 }
 
 export interface WorkspaceFilesystemGrant {
@@ -575,6 +579,64 @@ export function prepareWorkspaceProcess(options: WorkspaceProcessOptions): Prepa
   return { ...networkWrapped, env, timeoutMs, maxOutputBytes, cleanup: cleanupSandboxTemp };
 }
 
+interface SubprocessWaiter {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  cleanup: () => void;
+}
+
+let activeSubprocesses = 0;
+const subprocessWaiters: SubprocessWaiter[] = [];
+
+export function getSubprocessPoolSnapshot(): { active: number; queued: number; limit: number } {
+  return {
+    active: activeSubprocesses,
+    queued: subprocessWaiters.length,
+    limit: Math.max(1, config.maxConcurrentSubprocesses),
+  };
+}
+
+function acquireSubprocessSlot(signal?: AbortSignal): Promise<() => void> {
+  const limit = Math.max(1, config.maxConcurrentSubprocesses);
+  const createReleaser = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      activeSubprocesses = Math.max(0, activeSubprocesses - 1);
+      while (subprocessWaiters.length > 0 && activeSubprocesses < Math.max(1, config.maxConcurrentSubprocesses)) {
+        const next = subprocessWaiters.shift()!;
+        next.cleanup();
+        activeSubprocesses += 1;
+        next.resolve();
+      }
+    };
+  };
+
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("The operation was aborted", "AbortError"));
+  }
+  if (activeSubprocesses < limit) {
+    activeSubprocesses += 1;
+    return Promise.resolve(createReleaser());
+  }
+  return new Promise<() => void>((resolve, reject) => {
+    const onAbort = () => {
+      const idx = subprocessWaiters.indexOf(waiter);
+      if (idx !== -1) subprocessWaiters.splice(idx, 1);
+      waiter.cleanup();
+      reject(new DOMException("The operation was aborted", "AbortError"));
+    };
+    const waiter: SubprocessWaiter = {
+      resolve: () => resolve(createReleaser()),
+      reject,
+      cleanup: () => signal?.removeEventListener("abort", onAbort),
+    };
+    subprocessWaiters.push(waiter);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Promise<string> {
   if (
     process.platform === "win32" &&
@@ -586,9 +648,18 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
     const capability = await ensureWindowsNativeSandboxReady();
     if (!capability.available) return `Error: ${capability.reason || "Set up the Windows sandbox in desktop settings before running Agent commands"}`;
   }
+  let releaseSlot: () => void;
+  try {
+    releaseSlot = await acquireSubprocessSlot(options.signal);
+  } catch {
+    return "Error: Stopped during process execution";
+  }
   let prepared: PreparedWorkspaceProcess;
   try { prepared = prepareWorkspaceProcess(options); }
-  catch (error) { return `Error: ${error instanceof Error ? error.message : String(error)}`; }
+  catch (error) {
+    releaseSlot();
+    return `Error: ${error instanceof Error ? error.message : String(error)}`;
+  }
   const { env, timeoutMs, maxOutputBytes, cleanup: cleanupSandboxTemp } = prepared;
   const networkWrapped = prepared;
   return new Promise((resolve) => {
@@ -609,24 +680,64 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
         child.once("close", cleanupSandboxTemp);
         try { processGroupKill(child.pid, "SIGKILL"); } catch { /* Already closed. */ }
       } else cleanupSandboxTemp();
+      releaseSlot();
       resolve(`Error: ${(error as Error).message}`);
       return;
     }
 
     const outputBuffer = new BoundedOutputBuffer(maxOutputBytes);
+    const streamCallback = options.onOutputChunk;
+    const stdoutDecoder = streamCallback ? new StringDecoder("utf8") : undefined;
+    const stderrDecoder = streamCallback ? new StringDecoder("utf8") : undefined;
+    let pendingStream = "";
+    let streamFlushTimer: NodeJS.Timeout | undefined;
+    const STREAM_FLUSH_MS = 150;
+    const STREAM_FLUSH_CHARS = 4096;
+    const flushStream = () => {
+      if (streamFlushTimer) {
+        clearTimeout(streamFlushTimer);
+        streamFlushTimer = undefined;
+      }
+      if (!streamCallback || !pendingStream) return;
+      const payload = redactSecrets(pendingStream);
+      pendingStream = "";
+      if (!payload) return;
+      try { streamCallback(payload); } catch { /* live preview callback must not break execution */ }
+    };
+    const pushStreamChunk = (decoder: StringDecoder | undefined, chunk: Buffer) => {
+      if (!decoder || !streamCallback) return;
+      const text = decoder.write(chunk);
+      if (!text) return;
+      pendingStream += text;
+      if (pendingStream.length >= STREAM_FLUSH_CHARS) {
+        flushStream();
+      } else if (!streamFlushTimer) {
+        streamFlushTimer = setTimeout(flushStream, STREAM_FLUSH_MS);
+        streamFlushTimer.unref?.();
+      }
+    };
     let settled = false;
     let timeout: NodeJS.Timeout | undefined;
     let forceKill: NodeJS.Timeout | undefined;
-    const append = (chunk: Buffer) => {
+    const appendStdout = (chunk: Buffer) => {
       outputBuffer.append(chunk);
+      pushStreamChunk(stdoutDecoder, chunk);
+    };
+    const appendStderr = (chunk: Buffer) => {
+      outputBuffer.append(chunk);
+      pushStreamChunk(stderrDecoder, chunk);
     };
     const finish = (result: string, preserveForceKill = false, deferCleanup = false) => {
       if (settled) return;
       settled = true;
+      if (stdoutDecoder) pendingStream += stdoutDecoder.end();
+      if (stderrDecoder) pendingStream += stderrDecoder.end();
+      flushStream();
       if (timeout) clearTimeout(timeout);
       if (forceKill && !preserveForceKill) clearTimeout(forceKill);
       options.signal?.removeEventListener("abort", abort);
       if (!deferCleanup) cleanupSandboxTemp();
+      releaseSlot();
       resolve(result.length <= maxOutputBytes ? result : result.slice(-maxOutputBytes));
     };
     const terminate = () => {
@@ -640,8 +751,8 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
     };
     const abort = () => { terminate(); finish("Error: Stopped during process execution", true, Boolean(prepared.cancel)); };
 
-    child.stdout.on("data", append);
-    child.stderr.on("data", append);
+    child.stdout.on("data", appendStdout);
+    child.stderr.on("data", appendStderr);
     options.signal?.addEventListener("abort", abort, { once: true });
     timeout = setTimeout(() => { terminate(); const trimmed = outputBuffer.toString().trim(); finish(`Error: Timeout (${timeoutMs}ms)${trimmed ? `\n${trimmed}` : ""}`, true, Boolean(prepared.cancel)); }, timeoutMs);
     timeout.unref?.();

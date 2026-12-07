@@ -67,6 +67,9 @@ services:
       # Agent tuning (optional)
       - MAX_AGENT_ITERATIONS=30
       - AGENT_CONTEXT_COMPACT_THRESHOLD=60000
+      - MAX_CONCURRENT_RUNS_GLOBAL=${MAX_CONCURRENT_RUNS_GLOBAL:-6}
+      - MAX_CONCURRENT_RUNS_PER_USER=${MAX_CONCURRENT_RUNS_PER_USER:-2}
+      - MAX_CONCURRENT_SUBPROCESSES=${MAX_CONCURRENT_SUBPROCESSES:-4}
       # External MCP endpoints (comma-separated; can also be managed in admin Settings)
       - MCP_BASE_URLS=
       - MCP_LAZY_URLS=

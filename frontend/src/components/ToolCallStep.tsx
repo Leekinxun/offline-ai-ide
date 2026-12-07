@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from "react";
+import React, { useState, useCallback, useEffect, useRef } from "react";
 import "./ToolCallStep.css";
 import { FileUpdate, ToolCallStep as ToolCallStepType } from "../types";
 import {
@@ -62,7 +62,15 @@ export const ToolCallStep: React.FC<Props> = ({
 }) => {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const liveOutputRef = useRef<HTMLPreElement>(null);
   const isPending = step.result === undefined;
+  const hasLiveOutput = isPending && Boolean(step.streamingOutput);
+
+  useEffect(() => {
+    if (hasLiveOutput && liveOutputRef.current) {
+      liveOutputRef.current.scrollTop = liveOutputRef.current.scrollHeight;
+    }
+  }, [hasLiveOutput, step.streamingOutput]);
   const canJumpToEdit =
     step.name === "edit_file" &&
     !!step.fileUpdate?.selection &&
@@ -102,11 +110,23 @@ export const ToolCallStep: React.FC<Props> = ({
         {isPending && <Loader2 size={13} className="tool-call-spinner" />}
         {step.isError && <AlertCircle size={13} className="tool-call-error-icon" />}
       </div>
+      {hasLiveOutput && !expanded && (
+        <div className="tool-call-live-output">
+          <div className="tool-call-live-label">{t("toolCall.liveOutput")}</div>
+          <pre ref={liveOutputRef}>{step.streamingOutput}</pre>
+        </div>
+      )}
       {expanded && (
         <div className="tool-call-body">
           <div className="tool-call-input">
             <pre>{JSON.stringify(step.input, null, 2)}</pre>
           </div>
+          {hasLiveOutput && (
+            <div className="tool-call-live-output">
+              <div className="tool-call-live-label">{t("toolCall.liveOutput")}</div>
+              <pre ref={liveOutputRef}>{step.streamingOutput}</pre>
+            </div>
+          )}
           {step.result !== undefined && (
             <div className={`tool-call-result${step.isError ? " error" : ""}`}>
               <pre>{step.result}</pre>

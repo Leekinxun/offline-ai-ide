@@ -37,7 +37,7 @@ test("additional LLM endpoints persist and legacy updates retain them", (t) => {
     assert.equal(saved.models[0].apiUrl, saved.models[1].apiUrl);
     assert.equal(saved.models[0].apiKey, saved.models[1].apiKey);
     assert.deepEqual(resolveModelEndpoint("profile-model"), {
-      modelName: "profile-model", apiUrl: saved.vllmApiUrl, apiKey: saved.vllmApiKey,
+      modelName: "profile-model", apiUrl: saved.vllmApiUrl, apiKey: saved.vllmApiKey, apiProtocol: saved.apiProtocol,
     });
     const { models: _models, ...legacyPayload } = saved;
     updateLlmSettings(legacyPayload);

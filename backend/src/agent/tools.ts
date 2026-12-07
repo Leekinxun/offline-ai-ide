@@ -440,7 +440,7 @@ export const TOOL_DISPATCH: Record<string, ToolHandler> = {
     const command = typeof args.command === "string" ? args.command : "";
     if (ctx.readOnlyShellCommand !== undefined && (command !== ctx.readOnlyShellCommand || args.allow_network === true)) return "Error: Read-only command changed after authorization";
     if (args.allow_network !== true && planReadOnlyShell(command)) {
-      return runReadOnlyShellCommand(command, ctx.workspaceDir, ctx.signal, { readPaths: ctx.filesystemSandbox?.readPaths || [], writePaths: [] });
+      return runReadOnlyShellCommand(command, ctx.workspaceDir, ctx.signal, { readPaths: ctx.filesystemSandbox?.readPaths || [], writePaths: [] }, ctx.onToolOutput);
     }
     if (ctx.readOnlyShellCommand !== undefined) return "Error: Read-only authorization cannot run a writable shell";
     let networkExecutionGrant;
@@ -450,10 +450,11 @@ export const TOOL_DISPATCH: Record<string, ToolHandler> = {
     return ctx.mode === "review" || ctx.mode === "plan"
       ? runInspectionCommand(args.command as string, ctx.workspaceDir, ctx.signal, {
           readPaths: ctx.filesystemSandbox?.readPaths || [], writePaths: [],
-        })
+        }, undefined, ctx.onToolOutput)
       : runWorkspaceCommand(args.command as string, ctx.workspaceDir, ctx.signal, {
       compatibilityShellAuthorized: ctx.compatibilityShellAuthorized === true,
       networkExecutionGrant,
+      onOutputChunk: ctx.onToolOutput,
       filesystem: {
         workspaceDir: ctx.workspaceDir,
         readPaths: ctx.filesystemSandbox?.readPaths || [],

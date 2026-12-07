@@ -115,6 +115,8 @@ interface LlmModelForm extends Record<LlmSamplingField, string> {
   modelName: string;
   supportsImageInput: boolean;
   supportsPdfInput: boolean;
+  reasoningEffort: "" | "low" | "medium" | "high";
+  reasoningSummary: "" | "auto" | "concise" | "detailed";
 }
 
 interface LlmEndpointForm {
@@ -136,6 +138,8 @@ function createLlmModel(model?: {
   maxTokens?: number | null;
   supportsImageInput?: boolean;
   supportsPdfInput?: boolean;
+  reasoningEffort?: "low" | "medium" | "high" | null;
+  reasoningSummary?: "auto" | "concise" | "detailed" | null;
 }): LlmModelForm {
   return {
     id: ++nextLlmFormId,
@@ -147,6 +151,8 @@ function createLlmModel(model?: {
     maxTokens: model?.maxTokens?.toString() || "",
     supportsImageInput: model?.supportsImageInput === true,
     supportsPdfInput: model?.supportsPdfInput === true,
+    reasoningEffort: model?.reasoningEffort || "",
+    reasoningSummary: model?.reasoningSummary || "",
   };
 }
 
@@ -175,6 +181,8 @@ function llmSettingsToForm(settings: LlmSettings): LlmFormState {
     maxTokens: settings.maxTokens,
     supportsImageInput: settings.supportsImageInput,
     supportsPdfInput: settings.supportsPdfInput,
+    reasoningEffort: settings.reasoningEffort,
+    reasoningSummary: settings.reasoningSummary,
   }), defaultProtocol)];
   for (const model of Array.isArray(settings.models) ? settings.models : []) {
     const modelProtocol = normalizeLlmApiProtocol(model.apiProtocol);
@@ -690,7 +698,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }));
   };
 
-  const updateLlmModel = (endpointId: number, modelId: number, field: "modelName" | LlmSamplingField | "supportsImageInput" | "supportsPdfInput", value: string | boolean) => {
+  const updateLlmModel = (
+    endpointId: number,
+    modelId: number,
+    field: "modelName" | LlmSamplingField | "supportsImageInput" | "supportsPdfInput" | "reasoningEffort" | "reasoningSummary",
+    value: string | boolean
+  ) => {
     setLlmForm((prev) => ({
       ...prev,
       endpoints: prev.endpoints.map((endpoint) =>
@@ -799,6 +812,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       maxTokens: defaultValues.maxTokens,
       supportsImageInput: defaultModel.supportsImageInput,
       supportsPdfInput: defaultModel.supportsPdfInput,
+      reasoningEffort: defaultModel.reasoningEffort || null,
+      reasoningSummary: defaultModel.reasoningSummary || null,
       models: endpoints.flatMap((endpoint, endpointIndex) => endpoint.models.flatMap((model, modelIndex) => {
         if (endpointIndex === 0 && modelIndex === 0) return [];
         return [{
@@ -808,6 +823,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           apiProtocol: endpoint.apiProtocol,
           supportsImageInput: model.supportsImageInput,
           supportsPdfInput: model.supportsPdfInput,
+          ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
+          ...(model.reasoningSummary ? { reasoningSummary: model.reasoningSummary } : {}),
           ...values.get(model.id),
         }];
       })),
@@ -2095,6 +2112,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                   </label>
                                 ))}
                               </div>
+                              {endpoint.apiProtocol === "openai-responses" && (
+                                <div className="settings-form-row">
+                                  <label className="settings-field">
+                                    <span>{t("settings.reasoningEffort")}</span>
+                                    <select
+                                      className="settings-input"
+                                      value={model.reasoningEffort}
+                                      onChange={(e) => updateLlmModel(endpoint.id, model.id, "reasoningEffort", e.target.value)}
+                                    >
+                                      <option value="">{t("settings.reasoningEffort.default")}</option>
+                                      <option value="low">{t("settings.reasoningEffort.low")}</option>
+                                      <option value="medium">{t("settings.reasoningEffort.medium")}</option>
+                                      <option value="high">{t("settings.reasoningEffort.high")}</option>
+                                    </select>
+                                  </label>
+                                  <label className="settings-field">
+                                    <span>{t("settings.reasoningSummary")}</span>
+                                    <select
+                                      className="settings-input"
+                                      value={model.reasoningSummary}
+                                      onChange={(e) => updateLlmModel(endpoint.id, model.id, "reasoningSummary", e.target.value)}
+                                    >
+                                      <option value="">{t("settings.reasoningSummary.off")}</option>
+                                      <option value="auto">{t("settings.reasoningSummary.auto")}</option>
+                                      <option value="concise">{t("settings.reasoningSummary.concise")}</option>
+                                      <option value="detailed">{t("settings.reasoningSummary.detailed")}</option>
+                                    </select>
+                                  </label>
+                                </div>
+                              )}
                               <div className="settings-model-input-capabilities">
                                 <label className="settings-checkbox">
                                   <input

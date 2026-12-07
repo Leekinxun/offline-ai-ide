@@ -32,6 +32,8 @@ import { migrationsRouter } from "./routes/migrations.js";
 import { authMiddleware } from "./auth/middleware.js";
 import { getWsSession } from "./auth/middleware.js";
 import { handleChatWs } from "./ws/chat.js";
+import { getConcurrencySnapshot } from "./chat/runCoordinator.js";
+import { getSubprocessPoolSnapshot } from "./agent/processSandbox.js";
 import { handleTerminalWs, closeTerminalClient, stopTerminalSessionsForToken, stopTerminalSessionsForWorkspaceChange, recheckTerminalSessions, shutdownTerminalSessions } from "./ws/terminal.js";
 import { subscribeTeamAccessChanges } from "./team/teamManager.js";
 import { handleTeamWs } from "./ws/team.js";
@@ -87,7 +89,19 @@ app.use("/api/extension-policy", authMiddleware, extensionsPolicyRouter);
 app.use("/api/model-governance", authMiddleware, modelGovernanceRouter);
 app.use("/api/migrations", authMiddleware, migrationsRouter);
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok" });
+  const runs = getConcurrencySnapshot();
+  const subprocesses = getSubprocessPoolSnapshot();
+  res.json({
+    status: "ok",
+    concurrency: {
+      activeRuns: runs.activeRunsGlobal,
+      maxConcurrentRunsGlobal: runs.maxConcurrentRunsGlobal,
+      maxConcurrentRunsPerUser: runs.maxConcurrentRunsPerUser,
+      activeSubprocesses: subprocesses.active,
+      queuedSubprocesses: subprocesses.queued,
+      maxConcurrentSubprocesses: subprocesses.limit,
+    },
+  });
 });
 
 // Static frontend files

@@ -146,15 +146,40 @@ export function buildAnthropicRequestBody(
   const systemText = [options.systemPrompt?.trim(), ...extraSystem]
     .filter((entry): entry is string => Boolean(entry))
     .join("\n\n");
+  const enableCaching = options.promptCaching !== false;
+
+  const wireMessages: AnthropicWireMessage[] = messages.map((msg) => ({
+    role: msg.role,
+    content: msg.content.map((block) => ({ ...block })),
+  }));
+
+  if (enableCaching) {
+    // Mark the last block of the most recent user message (which holds user input
+    // or the latest tool_result batch) as an ephemeral cache breakpoint so multi-turn
+    // tool loops reuse the cached conversation prefix.
+    for (let i = wireMessages.length - 1; i >= 0; i -= 1) {
+      const candidate = wireMessages[i];
+      if (candidate.role === "user" && candidate.content.length > 0) {
+        const lastIdx = candidate.content.length - 1;
+        candidate.content[lastIdx] = {
+          ...candidate.content[lastIdx],
+          cache_control: { type: "ephemeral" },
+        };
+        break;
+      }
+    }
+  }
 
   const body: Record<string, unknown> = {
     model: options.model,
     max_tokens: options.maxTokens,
-    messages,
+    messages: wireMessages,
   };
 
   if (systemText) {
-    body.system = systemText;
+    body.system = enableCaching
+      ? [{ type: "text", text: systemText, cache_control: { type: "ephemeral" } }]
+      : systemText;
   }
   if (typeof options.temperature === "number") {
     body.temperature = options.temperature;
@@ -166,10 +191,13 @@ export function buildAnthropicRequestBody(
     body.stream = options.stream;
   }
   if (options.tools?.length) {
-    body.tools = options.tools.map((tool) => ({
+    body.tools = options.tools.map((tool, index) => ({
       name: tool.function.name,
       description: tool.function.description,
       input_schema: tool.function.parameters || { type: "object", properties: {} },
+      ...(enableCaching && index === options.tools!.length - 1
+        ? { cache_control: { type: "ephemeral" } }
+        : {}),
     }));
   }
 
@@ -220,6 +248,31 @@ function computeAnthropicPromptTokens(usage: Record<string, unknown> | undefined
   return base + cacheRead + cacheCreation;
 }
 
+function buildAnthropicUsageObject(
+  promptTokens: number | undefined,
+  completionTokens: number | undefined,
+  cacheReadTokens: number | undefined,
+  cacheCreationTokens: number | undefined
+): OpenAIResponse["usage"] | undefined {
+  if (promptTokens === undefined && completionTokens === undefined) return undefined;
+  return {
+    ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}),
+    ...(completionTokens !== undefined ? { completion_tokens: completionTokens } : {}),
+    ...(promptTokens !== undefined && completionTokens !== undefined
+      ? { total_tokens: promptTokens + completionTokens }
+      : {}),
+    ...(typeof cacheReadTokens === "number" && cacheReadTokens > 0
+      ? {
+          prompt_cache_hit_tokens: cacheReadTokens,
+          prompt_tokens_details: { cached_tokens: cacheReadTokens },
+        }
+      : {}),
+    ...(typeof cacheCreationTokens === "number" && cacheCreationTokens > 0
+      ? { prompt_cache_creation_tokens: cacheCreationTokens }
+      : {}),
+  };
+}
+
 export async function readAnthropicMessagesResponse(
   response: Response,
   callbacks: ChatCompletionStreamCallbacks = {},
@@ -255,16 +308,9 @@ export async function readAnthropicMessagesResponse(
     const rawUsage = payload.usage as Record<string, unknown> | undefined;
     const promptTokens = computeAnthropicPromptTokens(rawUsage);
     const completionTokens = typeof rawUsage?.output_tokens === "number" ? rawUsage.output_tokens : undefined;
-    const usage =
-      promptTokens !== undefined || completionTokens !== undefined
-        ? {
-            ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}),
-            ...(completionTokens !== undefined ? { completion_tokens: completionTokens } : {}),
-            ...(promptTokens !== undefined && completionTokens !== undefined
-              ? { total_tokens: promptTokens + completionTokens }
-              : {}),
-          }
-        : undefined;
+    const cacheReadTokens = typeof rawUsage?.cache_read_input_tokens === "number" ? rawUsage.cache_read_input_tokens : undefined;
+    const cacheCreationTokens = typeof rawUsage?.cache_creation_input_tokens === "number" ? rawUsage.cache_creation_input_tokens : undefined;
+    const usage = buildAnthropicUsageObject(promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens);
     const finishReason = mapAnthropicStopReason(payload.stop_reason, toolCalls.length > 0);
     return {
       choices: [
@@ -288,6 +334,8 @@ export async function readAnthropicMessagesResponse(
   let finishReason: "stop" | "tool_calls" | "length" | null = null;
   let promptTokens: number | undefined;
   let completionTokens: number | undefined;
+  let cacheReadTokens: number | undefined;
+  let cacheCreationTokens: number | undefined;
   const toolCallsByIndex = new Map<number, OpenAIToolCall>();
 
   const idleTimeoutMs = resolvePositiveTimeoutMs(
@@ -314,6 +362,8 @@ export async function readAnthropicMessagesResponse(
       const parsedPrompt = computeAnthropicPromptTokens(msgUsage);
       if (parsedPrompt !== undefined) promptTokens = parsedPrompt;
       if (typeof msgUsage?.output_tokens === "number") completionTokens = msgUsage.output_tokens;
+      if (typeof msgUsage?.cache_read_input_tokens === "number") cacheReadTokens = msgUsage.cache_read_input_tokens;
+      if (typeof msgUsage?.cache_creation_input_tokens === "number") cacheCreationTokens = msgUsage.cache_creation_input_tokens;
     } else if (eventType === "content_block_start") {
       const index = typeof payload.index === "number" ? payload.index : toolCallsByIndex.size;
       const block = payload.content_block as Record<string, unknown> | undefined;
@@ -388,16 +438,7 @@ export async function readAnthropicMessagesResponse(
       },
     }));
 
-  const usage =
-    promptTokens !== undefined || completionTokens !== undefined
-      ? {
-          ...(promptTokens !== undefined ? { prompt_tokens: promptTokens } : {}),
-          ...(completionTokens !== undefined ? { completion_tokens: completionTokens } : {}),
-          ...(promptTokens !== undefined && completionTokens !== undefined
-            ? { total_tokens: promptTokens + completionTokens }
-            : {}),
-        }
-      : undefined;
+  const usage = buildAnthropicUsageObject(promptTokens, completionTokens, cacheReadTokens, cacheCreationTokens);
 
   return {
     choices: [

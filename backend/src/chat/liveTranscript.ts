@@ -1,7 +1,14 @@
 import type { WsServerMessage } from "../agent/types.js";
-import type { PersistedChatMessage } from "./history.js";
+import type { PersistedChatMessage, PersistedToolCallStep } from "./history.js";
 
-interface LiveAssistantMessage extends PersistedChatMessage {
+const MAX_LIVE_STREAMING_OUTPUT_CHARS = 16_384;
+
+interface LiveToolCallStep extends PersistedToolCallStep {
+  streamingOutput?: string;
+}
+
+interface LiveAssistantMessage extends Omit<PersistedChatMessage, "toolCalls"> {
+  toolCalls?: LiveToolCallStep[];
   activity?: { phase: "waiting" | "reasoning" | "responding" | "tool"; updatedAt: number; toolCallId?: string; waitingFor?: "acceptance" | "model" };
 }
 
@@ -29,19 +36,45 @@ export class LiveTranscript {
       this.messages.set(requestId, message);
       return;
     }
-    if (!["token", "thinking", "tool_call", "tool_result"].includes(event.type)) return;
+    if (!["token", "thinking", "tool_call", "tool_output", "tool_result"].includes(event.type)) return;
     this.active.add(requestId);
     const message: LiveAssistantMessage = this.messages.get(requestId) || { role: "assistant", requestId, content: "", timestamp: Date.now() };
     if (event.type === "token") { message.content += event.content; message.activity = { phase: "responding", updatedAt: Date.now() }; }
     if (event.type === "thinking") { message.thinking = (message.thinking || "") + event.content; message.activity = { phase: "reasoning", updatedAt: Date.now() }; }
-    if (event.type === "tool_call" || event.type === "tool_result") message.activity = { phase: "tool", toolCallId: event.toolCallId, updatedAt: Date.now() };
+    if (event.type === "tool_call" || event.type === "tool_output" || event.type === "tool_result") message.activity = { phase: "tool", toolCallId: event.toolCallId, updatedAt: Date.now() };
     if (event.type === "tool_call") message.toolCalls = [...(message.toolCalls || []).filter((tool) => tool.toolCallId !== event.toolCallId), {
       toolCallId: event.toolCallId, name: event.name, input: event.input,
     }];
-    if (event.type === "tool_result") message.toolCalls = [...(message.toolCalls || []).filter((tool) => tool.toolCallId !== event.toolCallId), {
-      ...(message.toolCalls || []).find((tool) => tool.toolCallId === event.toolCallId), toolCallId: event.toolCallId, name: event.name,
-      input: (message.toolCalls || []).find((tool) => tool.toolCallId === event.toolCallId)?.input || {}, result: event.result, isError: event.isError, fileUpdate: event.fileUpdate,
-    }];
+    if (event.type === "tool_output") {
+      const existing = (message.toolCalls || []).find((tool) => tool.toolCallId === event.toolCallId);
+      const combined = `${existing?.streamingOutput || ""}${event.content}`;
+      const bounded = combined.length > MAX_LIVE_STREAMING_OUTPUT_CHARS
+        ? combined.slice(-MAX_LIVE_STREAMING_OUTPUT_CHARS)
+        : combined;
+      message.toolCalls = [
+        ...(message.toolCalls || []).filter((tool) => tool.toolCallId !== event.toolCallId),
+        {
+          ...(existing || { toolCallId: event.toolCallId, name: event.name, input: {} }),
+          streamingOutput: bounded,
+        },
+      ];
+    }
+    if (event.type === "tool_result") {
+      const existing = (message.toolCalls || []).find((tool) => tool.toolCallId === event.toolCallId);
+      const { streamingOutput: _discarded, ...base } = existing || { toolCallId: event.toolCallId, name: event.name, input: {} };
+      message.toolCalls = [
+        ...(message.toolCalls || []).filter((tool) => tool.toolCallId !== event.toolCallId),
+        {
+          ...base,
+          toolCallId: event.toolCallId,
+          name: event.name,
+          input: existing?.input || {},
+          result: event.result,
+          isError: event.isError,
+          fileUpdate: event.fileUpdate,
+        },
+      ];
+    }
     this.messages.set(requestId, message);
   }
 

@@ -51,6 +51,13 @@ export interface ChatCompletionOptions {
   presencePenalty?: number;
   stream?: boolean;
   includeUsage?: boolean;
+  promptCacheKey?: string;
+  promptCaching?: boolean;
+  reasoning?: {
+    effort?: "low" | "medium" | "high";
+    summary?: "auto" | "concise" | "detailed";
+    budgetTokens?: number;
+  };
   requestTimeoutMs?: number;
   signal?: AbortSignal;
 }

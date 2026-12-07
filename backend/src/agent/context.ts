@@ -15,6 +15,7 @@ export type ContextStatus = "ready" | "compacting" | "warning";
 export interface ContextState {
   estimatedTokens: number;
   estimatedTokensAfter?: number;
+  estimationSource?: "provider_calibrated" | "heuristic";
   threshold: number;
   status: ContextStatus;
   compactionCount: number;
@@ -71,6 +72,74 @@ function truncateForSummary(value: string): string {
 /** A deliberately conservative heuristic that works without a tokenizer. */
 export function estimateMessageTokens(messages: OpenAIMessage[]): number {
   return Math.ceil(Buffer.byteLength(JSON.stringify(messages), "utf8") / 4) + estimateAttachmentReferenceTokens(messages);
+}
+
+export interface CalibratedTokenEstimate {
+  tokens: number;
+  source: "provider_calibrated" | "heuristic";
+  ratio: number;
+}
+
+/**
+ * Calibrates heuristic byte-length token estimates against real provider-reported
+ * `usage.prompt_tokens` so Chinese-heavy or dense-code conversations neither compact
+ * prematurely nor unexpectedly hit provider context overflow.
+ */
+export class ContextTokenCalibrator {
+  private ratio = 1;
+  private hasObservation = false;
+  private anchorMessageCount: number | null = null;
+  private anchorHistoryTokens = 0;
+
+  observe(input: {
+    actualPromptTokens: number;
+    heuristicTotalInputTokens: number;
+    heuristicHistoryTokens: number;
+    messageCount: number;
+  }): void {
+    const actual = Number.isFinite(input.actualPromptTokens) ? Math.max(0, Math.round(input.actualPromptTokens)) : 0;
+    const heuristicTotal = Math.max(1, Math.round(input.heuristicTotalInputTokens));
+    const heuristicHistory = Math.max(0, Math.round(input.heuristicHistoryTokens));
+    if (actual <= 0) return;
+
+    const observedRatio = Math.min(3.0, Math.max(0.4, actual / heuristicTotal));
+    this.ratio = this.hasObservation
+      ? Math.round((this.ratio * 0.3 + observedRatio * 0.7) * 1000) / 1000
+      : Math.round(observedRatio * 1000) / 1000;
+    this.hasObservation = true;
+
+    const staticHeuristicOverhead = Math.max(0, heuristicTotal - heuristicHistory);
+    const calibratedStaticOverhead = Math.round(staticHeuristicOverhead * this.ratio);
+    this.anchorHistoryTokens = Math.max(0, actual - calibratedStaticOverhead);
+    this.anchorMessageCount = Math.max(0, input.messageCount);
+  }
+
+  invalidateAnchor(): void {
+    this.anchorMessageCount = null;
+    this.anchorHistoryTokens = 0;
+  }
+
+  estimateHistoryTokens(messages: OpenAIMessage[]): CalibratedTokenEstimate {
+    if (!this.hasObservation) {
+      return { tokens: estimateMessageTokens(messages), source: "heuristic", ratio: 1 };
+    }
+    if (this.anchorMessageCount !== null && messages.length >= this.anchorMessageCount) {
+      const deltaMessages = messages.slice(this.anchorMessageCount);
+      const deltaTokens = deltaMessages.length > 0
+        ? Math.round(estimateMessageTokens(deltaMessages) * this.ratio)
+        : 0;
+      return {
+        tokens: Math.max(0, this.anchorHistoryTokens + deltaTokens),
+        source: "provider_calibrated",
+        ratio: this.ratio,
+      };
+    }
+    return {
+      tokens: Math.max(0, Math.round(estimateMessageTokens(messages) * this.ratio)),
+      source: "provider_calibrated",
+      ratio: this.ratio,
+    };
+  }
 }
 
 function compactEvidenceText(value: string, limit = DEFAULT_TOOL_EVIDENCE_LIMIT): string {

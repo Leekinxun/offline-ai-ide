@@ -17,7 +17,11 @@ import type { CapabilitySupport } from "./modelCapabilities.js";
 
 export interface ProviderChatCompletionOptions extends ChatCompletionOptions {
   structuredOutput?: boolean;
-  reasoning?: { effort?: "low" | "medium" | "high"; budgetTokens?: number };
+  reasoning?: {
+    effort?: "low" | "medium" | "high";
+    summary?: "auto" | "concise" | "detailed";
+    budgetTokens?: number;
+  };
 }
 
 export interface ProviderAdapter {
@@ -43,7 +47,7 @@ adapters.set(openAiCompatibleAdapter.id, openAiCompatibleAdapter);
 
 export const openAiResponsesAdapter: ProviderAdapter = {
   id: "openai-responses",
-  declaredSupports: { streaming: true, tool_calling: true, cancellation: true, usage_reporting: true },
+  declaredSupports: { streaming: true, tool_calling: true, cancellation: true, usage_reporting: true, reasoning_controls: true },
   createChatCompletion: callOpenAIResponses,
   readChatCompletion: readOpenAIResponsesResponse,
 };
@@ -51,7 +55,7 @@ adapters.set(openAiResponsesAdapter.id, openAiResponsesAdapter);
 
 export const anthropicMessagesAdapter: ProviderAdapter = {
   id: "anthropic-messages",
-  declaredSupports: { streaming: true, tool_calling: true, cancellation: true, usage_reporting: true },
+  declaredSupports: { streaming: true, tool_calling: true, cancellation: true, usage_reporting: true, reasoning_controls: true },
   createChatCompletion: callAnthropicMessages,
   readChatCompletion: readAnthropicMessagesResponse,
 };

@@ -30,6 +30,17 @@ export const LLM_API_PROTOCOLS = [
 
 export type LlmApiProtocol = (typeof LLM_API_PROTOCOLS)[number];
 
+export const LLM_REASONING_EFFORTS = ["low", "medium", "high"] as const;
+export type LlmReasoningEffort = (typeof LLM_REASONING_EFFORTS)[number];
+
+export const LLM_REASONING_SUMMARIES = ["auto", "concise", "detailed"] as const;
+export type LlmReasoningSummary = (typeof LLM_REASONING_SUMMARIES)[number];
+
+export interface LlmReasoningSettings {
+  reasoningEffort?: LlmReasoningEffort;
+  reasoningSummary?: LlmReasoningSummary;
+}
+
 export function resolveEffectiveProviderId(
   apiProtocol?: LlmApiProtocol,
   profileProviderId?: string
@@ -39,7 +50,7 @@ export function resolveEffectiveProviderId(
   return profileProviderId || "openai-compatible";
 }
 
-export interface LlmModelSettings extends LlmSamplingSettings, LlmInputSettings {
+export interface LlmModelSettings extends LlmSamplingSettings, LlmInputSettings, LlmReasoningSettings {
   modelName: string;
   apiUrl: string;
   apiKey: string;
@@ -47,7 +58,7 @@ export interface LlmModelSettings extends LlmSamplingSettings, LlmInputSettings 
   maxTokens?: number;
 }
 
-interface LlmRuntimeSettings extends LlmSamplingSettings, LlmInputSettings {
+interface LlmRuntimeSettings extends LlmSamplingSettings, LlmInputSettings, LlmReasoningSettings {
   vllmApiUrl: string;
   vllmApiKey: string;
   apiProtocol?: LlmApiProtocol;
@@ -62,7 +73,10 @@ interface LlmRuntimeSettings extends LlmSamplingSettings, LlmInputSettings {
 export interface ResolvedModelSampling extends LlmSamplingSettings { maxTokens: number; }
 
 type SamplingField = keyof LlmSamplingSettings;
-type PersistedLlmSettings = Omit<Partial<LlmRuntimeSettings>, SamplingField> & Partial<Record<SamplingField, number | null>>;
+type ReasoningField = keyof LlmReasoningSettings;
+type PersistedLlmSettings = Omit<Partial<LlmRuntimeSettings>, SamplingField | ReasoningField>
+  & Partial<Record<SamplingField, number | null>>
+  & Partial<Record<ReasoningField, string | null>>;
 
 export interface ModelFallbackSettings { apiUrl: string; apiKey?: string; model: string; providerId?: string; maxOutputTokens?: number; }
 
@@ -210,6 +224,45 @@ function loadLlmApiProtocol(value: unknown): LlmApiProtocol {
   catch { return "openai-completions"; }
 }
 
+function validateLlmReasoningEffort(value: unknown): LlmReasoningEffort | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "string" && (LLM_REASONING_EFFORTS as readonly string[]).includes(value)) {
+    return value as LlmReasoningEffort;
+  }
+  throw new LlmSettingsValidationError(`reasoningEffort must be one of: ${LLM_REASONING_EFFORTS.join(", ")}`);
+}
+
+function validateLlmReasoningSummary(value: unknown): LlmReasoningSummary | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "string" && (LLM_REASONING_SUMMARIES as readonly string[]).includes(value)) {
+    return value as LlmReasoningSummary;
+  }
+  throw new LlmSettingsValidationError(`reasoningSummary must be one of: ${LLM_REASONING_SUMMARIES.join(", ")}`);
+}
+
+function validateLlmReasoningSettings(raw: Record<string, unknown>): LlmReasoningSettings {
+  const result: LlmReasoningSettings = {};
+  if (raw.reasoningEffort !== undefined) {
+    const effort = validateLlmReasoningEffort(raw.reasoningEffort);
+    if (effort) result.reasoningEffort = effort;
+  }
+  if (raw.reasoningSummary !== undefined) {
+    const summary = validateLlmReasoningSummary(raw.reasoningSummary);
+    if (summary) result.reasoningSummary = summary;
+  }
+  return result;
+}
+
+function loadLlmReasoningEffort(value: unknown): LlmReasoningEffort | undefined {
+  try { return validateLlmReasoningEffort(value); }
+  catch { return undefined; }
+}
+
+function loadLlmReasoningSummary(value: unknown): LlmReasoningSummary | undefined {
+  try { return validateLlmReasoningSummary(value); }
+  catch { return undefined; }
+}
+
 function loadLlmSamplingNumber(value: unknown, field: SamplingField): number | undefined {
   try { return validateLlmSamplingNumber(value, field); }
   catch { return undefined; }
@@ -238,6 +291,7 @@ function validateAdditionalLlmModels(value: unknown, defaultModelName: string): 
       ...(raw.apiProtocol !== undefined ? { apiProtocol: validateLlmApiProtocol(raw.apiProtocol) } : {}),
       ...validateLlmSamplingFields(raw),
       ...validateLlmInputSettings(raw),
+      ...validateLlmReasoningSettings(raw),
       ...(raw.maxTokens !== undefined ? { maxTokens: validateLlmMaxTokens(raw.maxTokens) } : {}),
     };
   });
@@ -584,6 +638,8 @@ export const config = {
   models: loadAdditionalLlmModels(persistedLlmSettings.models, initialModelName),
   supportsImageInput: persistedLlmSettings.supportsImageInput === true,
   supportsPdfInput: persistedLlmSettings.supportsPdfInput === true,
+  reasoningEffort: loadLlmReasoningEffort(persistedLlmSettings.reasoningEffort ?? process.env.LLM_REASONING_EFFORT),
+  reasoningSummary: loadLlmReasoningSummary(persistedLlmSettings.reasoningSummary ?? process.env.LLM_REASONING_SUMMARY),
   temperature:
     persistedLlmSettings.temperature === null
       ? undefined
@@ -613,6 +669,18 @@ export const config = {
   agentMaxTokens: parsePositiveInteger(
     persistedLlmSettings.maxTokens,
     parsePositiveInteger(process.env.AGENT_MAX_TOKENS, 8192)
+  ),
+  maxConcurrentRunsGlobal: parsePositiveInteger(
+    process.env.MAX_CONCURRENT_RUNS_GLOBAL,
+    6
+  ),
+  maxConcurrentRunsPerUser: parsePositiveInteger(
+    process.env.MAX_CONCURRENT_RUNS_PER_USER,
+    2
+  ),
+  maxConcurrentSubprocesses: parsePositiveInteger(
+    process.env.MAX_CONCURRENT_SUBPROCESSES,
+    4
   ),
   modelFallbacks: normalizeModelFallbacks(persistedLlmSettings.fallbacks),
   mcpBaseUrls: initialMcpUrls,
@@ -741,6 +809,19 @@ export function getLlmSettings(): LlmRuntimeSettings {
     ...(typeof config.topP === "number" ? { topP: config.topP } : {}),
     ...(typeof config.frequencyPenalty === "number" ? { frequencyPenalty: config.frequencyPenalty } : {}),
     ...(typeof config.presencePenalty === "number" ? { presencePenalty: config.presencePenalty } : {}),
+    ...(config.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}),
+    ...(config.reasoningSummary ? { reasoningSummary: config.reasoningSummary } : {}),
+  };
+}
+
+export function resolveModelReasoning(modelName: string): { effort?: LlmReasoningEffort; summary?: LlmReasoningSummary } | undefined {
+  const model = config.models.find((candidate) => candidate.modelName === modelName);
+  const effort = model?.reasoningEffort ?? (model ? undefined : config.reasoningEffort);
+  const summary = model?.reasoningSummary ?? (model ? undefined : config.reasoningSummary);
+  if (!effort && !summary) return undefined;
+  return {
+    ...(effort ? { effort } : {}),
+    ...(summary ? { summary } : {}),
   };
 }
 
@@ -848,15 +929,25 @@ export function clearPluginOverride(
   return nextOverrides;
 }
 
-export function updateLlmSettings(next: Omit<LlmRuntimeSettings, "models" | SamplingField> & {
+export function updateLlmSettings(next: Omit<LlmRuntimeSettings, "models" | SamplingField | ReasoningField> & {
   models?: unknown;
-} & Partial<Record<SamplingField, number | null>>): LlmRuntimeSettings {
+} & Partial<Record<SamplingField, number | null>> & Partial<Record<ReasoningField, string | null>>): LlmRuntimeSettings {
   const modelName = validateLlmModelName(next.modelName);
   const vllmApiUrl = validateLlmApiUrl(next.vllmApiUrl);
   const apiProtocol = next.apiProtocol === undefined ? config.apiProtocol : validateLlmApiProtocol(next.apiProtocol);
   const models = validateAdditionalLlmModels(next.models === undefined ? config.models : next.models, modelName);
   const maxTokens = validateLlmMaxTokens(next.maxTokens);
   const inputSettings = validateLlmInputSettings(next as unknown as Record<string, unknown>);
+  const reasoningEffort = next.reasoningEffort === undefined
+    ? config.reasoningEffort
+    : next.reasoningEffort === null || next.reasoningEffort === ""
+      ? undefined
+      : validateLlmReasoningEffort(next.reasoningEffort);
+  const reasoningSummary = next.reasoningSummary === undefined
+    ? config.reasoningSummary
+    : next.reasoningSummary === null || next.reasoningSummary === ""
+      ? undefined
+      : validateLlmReasoningSummary(next.reasoningSummary);
   const sampling: LlmSamplingSettings = {};
   for (const field of LLM_SAMPLING_FIELDS) {
     const incoming = next[field];
@@ -870,6 +961,8 @@ export function updateLlmSettings(next: Omit<LlmRuntimeSettings, "models" | Samp
   config.models = models;
   config.supportsImageInput = inputSettings.supportsImageInput ?? config.supportsImageInput;
   config.supportsPdfInput = inputSettings.supportsPdfInput ?? config.supportsPdfInput;
+  config.reasoningEffort = reasoningEffort;
+  config.reasoningSummary = reasoningSummary;
   config.agentMaxTokens = maxTokens;
   config.maxAgentIterations = next.maxAgentIterations;
   config.systemPrompt = next.systemPrompt || "";
@@ -882,6 +975,8 @@ export function updateLlmSettings(next: Omit<LlmRuntimeSettings, "models" | Samp
   for (const field of LLM_SAMPLING_FIELDS) {
     if (next[field] === null) persistedLlm[field] = null;
   }
+  if (next.reasoningEffort === null || next.reasoningEffort === "") persistedLlm.reasoningEffort = null;
+  if (next.reasoningSummary === null || next.reasoningSummary === "") persistedLlm.reasoningSummary = null;
   persistedAppSettings = {
     ...persistedAppSettings,
     llm: persistedLlm,

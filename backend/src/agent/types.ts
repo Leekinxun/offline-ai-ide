@@ -184,6 +184,7 @@ export type WsServerMessage = (
       requestId: string;
       estimatedTokens: number;
       estimatedTokensAfter?: number;
+      estimationSource?: "provider_calibrated" | "heuristic";
       threshold: number;
       status: "ready" | "compacting" | "warning";
       compactionCount: number;
@@ -282,6 +283,13 @@ export type WsServerMessage = (
       pendingApprovals: import("./toolApproval.js").ToolApprovalRequestEvent[];
     }
   | {
+      type: "tool_output";
+      requestId: string;
+      toolCallId: string;
+      name: string;
+      content: string;
+    }
+  | {
       type: "tool_result";
       requestId: string;
       toolCallId: string;
@@ -342,6 +350,8 @@ export interface ToolContext {
   conversationId?: string;
   runId?: string;
   executionPlan?: import("../chat/executionPlans.js").ExecutionPlan;
+  /** Optional callback for streaming redacted incremental output from long-running tools. */
+  onToolOutput?: (chunk: string) => void;
 }
 
 // --- Todo types ---

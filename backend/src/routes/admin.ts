@@ -500,6 +500,8 @@ adminRouter.put("/llm", (req, res) => {
       ...(req.body.topP !== undefined ? { topP: req.body.topP } : {}),
       ...(req.body.frequencyPenalty !== undefined ? { frequencyPenalty: req.body.frequencyPenalty } : {}),
       ...(req.body.presencePenalty !== undefined ? { presencePenalty: req.body.presencePenalty } : {}),
+      ...(req.body.reasoningEffort !== undefined ? { reasoningEffort: req.body.reasoningEffort } : {}),
+      ...(req.body.reasoningSummary !== undefined ? { reasoningSummary: req.body.reasoningSummary } : {}),
     });
     res.json({ llm });
   } catch (error: any) {

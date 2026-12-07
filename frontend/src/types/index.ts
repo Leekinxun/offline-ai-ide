@@ -48,6 +48,7 @@ export interface ToolCallStep {
   toolCallId: string;
   name: string;
   input: Record<string, unknown>;
+  streamingOutput?: string;
   result?: string;
   isError?: boolean;
   fileUpdate?: FileUpdate;
@@ -816,6 +817,9 @@ export type LlmApiProtocol =
   | "openai-responses"
   | "anthropic-messages";
 
+export type LlmReasoningEffort = "low" | "medium" | "high";
+export type LlmReasoningSummary = "auto" | "concise" | "detailed";
+
 export interface LlmSettings {
   vllmApiUrl: string;
   vllmApiKey: string;
@@ -833,6 +837,8 @@ export interface LlmSettings {
     maxTokens?: number;
     supportsImageInput?: boolean;
     supportsPdfInput?: boolean;
+    reasoningEffort?: LlmReasoningEffort;
+    reasoningSummary?: LlmReasoningSummary;
   }>;
   temperature?: number | null;
   topP?: number | null;
@@ -841,6 +847,8 @@ export interface LlmSettings {
   maxTokens: number;
   supportsImageInput?: boolean;
   supportsPdfInput?: boolean;
+  reasoningEffort?: LlmReasoningEffort | null;
+  reasoningSummary?: LlmReasoningSummary | null;
   maxAgentIterations: number;
   systemPrompt?: string;
 }
