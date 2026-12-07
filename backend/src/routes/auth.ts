@@ -1,4 +1,5 @@
 import { Router, type Request } from "express";
+import fs from "node:fs";
 import path from "node:path";
 import { matchesDesktopBootstrapCredential } from "../auth/desktopBootstrapCredential.js";
 import { isSamePath, sessionManager } from "../auth/sessionManager.js";
@@ -209,6 +210,9 @@ authRouter.post("/workspace/pick", authMiddleware, async (req, res) => {
 
   const previousWorkspace = session.workspaceDir;
   try {
+    if (process.env.CROWNFORGE_STARTUP_LOG) {
+      try { fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [workspace] pick requested from=${previousWorkspace}\n`, "utf8"); } catch {}
+    }
     const picked = await pickDesktopFolder(session.workspaceDir);
     if (!picked.path) {
       return res.json({ cancelled: true });
@@ -216,6 +220,9 @@ authRouter.post("/workspace/pick", authMiddleware, async (req, res) => {
     const result = sessionManager.changeWorkspaceFromTrustedDesktopPicker(session.token, picked.path);
     if (!result) {
       return res.status(400).json({ error: "Selected folder is not an accessible directory" });
+    }
+    if (process.env.CROWNFORGE_STARTUP_LOG) {
+      try { fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [workspace] switched to=${result.workspaceDir}\n`, "utf8"); } catch {}
     }
     if (result.workspaceDir !== previousWorkspace && !sessionManager.hasOtherSessionAtWorkspace(previousWorkspace, session.token)) {
       try { stopDiagnosticsSession(previousWorkspace); } catch { /* no active watcher */ }

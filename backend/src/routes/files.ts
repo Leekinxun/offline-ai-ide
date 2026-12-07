@@ -28,6 +28,7 @@ import {
 import { config } from "../config.js";
 import { readGitStatus, toRepositoryRelativePath } from "../files/gitStatus.js";
 import { CopyEntryError, copyWorkspaceEntry } from "../files/copyEntry.js";
+import { buildWorkspaceFileTree } from "../files/fileTree.js";
 import { MoveEntryError, moveWorkspaceEntry } from "../files/moveEntry.js";
 import {
   searchWorkspace,
@@ -303,40 +304,8 @@ function assertUploadTargetWritable(workspaceDir: string, relativePath: string, 
   }
 }
 
-function buildTree(dirPath: string, relPrefix = ""): FileNode[] {
-  const entries: FileNode[] = [];
-  let items: string[];
-  try {
-    items = fs.readdirSync(dirPath);
-  } catch {
-    return entries;
-  }
-
-  // Sort: directories first, then alphabetical
-  items.sort((a, b) => {
-    const aPath = path.join(dirPath, a);
-    const bPath = path.join(dirPath, b);
-    const aIsDir = fs.statSync(aPath).isDirectory();
-    const bIsDir = fs.statSync(bPath).isDirectory();
-    if (aIsDir !== bIsDir) return aIsDir ? -1 : 1;
-    return a.toLowerCase().localeCompare(b.toLowerCase());
-  });
-
-  for (const name of items) {
-    if (name.startsWith(".")) continue;
-    const full = path.join(dirPath, name);
-    const rel = relPrefix ? `${relPrefix}/${name}` : name;
-    try {
-      if (fs.statSync(full).isDirectory()) {
-        entries.push({ name, path: rel, type: "directory", children: buildTree(full, rel) });
-      } else {
-        entries.push({ name, path: rel, type: "file" });
-      }
-    } catch {
-      continue;
-    }
-  }
-  return entries;
+function buildTree(dirPath: string): FileNode[] {
+  return buildWorkspaceFileTree(dirPath);
 }
 
 function getDownloadName(relPath: string, isDirectory: boolean): string {
