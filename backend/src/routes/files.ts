@@ -26,7 +26,7 @@ import {
   safeMutationRelativePath,
 } from "../files/mutationRegistry.js";
 import { config } from "../config.js";
-import { readGitStatus, toRepositoryRelativePath } from "../files/gitStatus.js";
+import { readGitStatusAsync, toRepositoryRelativePath } from "../files/gitStatus.js";
 import { CopyEntryError, copyWorkspaceEntry } from "../files/copyEntry.js";
 import { buildWorkspaceFileTree } from "../files/fileTree.js";
 import { MoveEntryError, moveWorkspaceEntry } from "../files/moveEntry.js";
@@ -77,6 +77,7 @@ function readHeadDiffSource(workspaceDir: string, relPath: string): DiffSource {
       encoding: "utf-8",
       timeout: 10_000,
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     }).trim();
     if (Number(sizeText) > MAX_DIFF_SOURCE_BYTES) {
       return { content: "", binary: false, tooLarge: true };
@@ -87,6 +88,7 @@ function readHeadDiffSource(workspaceDir: string, relPath: string): DiffSource {
       timeout: 10_000,
       maxBuffer: MAX_DIFF_SOURCE_BYTES + 1,
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     });
     return decodeDiffSource(content);
   } catch {
@@ -440,10 +442,10 @@ filesRouter.get("/tree", (req, res) => {
 // GET /git-status
 // Uses fixed git arguments so the UI can inspect repository state without
 // exposing a general-purpose command execution endpoint.
-filesRouter.get("/git-status", (req, res) => {
+filesRouter.get("/git-status", async (req, res) => {
   const workspaceDir = getWorkspace(req);
   try {
-    return res.json(readGitStatus(workspaceDir));
+    return res.json(await readGitStatusAsync(workspaceDir));
   } catch {
     return res.json({
       isRepo: false,

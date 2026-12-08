@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -202,4 +203,23 @@ test("benchmark CLI reports and enforces its release-gate contract", async () =>
   assert.equal(passing.code, 0); assert.deepEqual(passReport.gate, { passed: true, targetMs: 15_000, maxFlakyRate: 0.01 });
   const failing = await run(0.0001); const failReport = JSON.parse(failing.stdout) as { gate: { passed: boolean } };
   assert.equal(failing.code, 2); assert.equal(failReport.gate.passed, false);
+});
+
+test("trace lock uses regular exclusive files instead of symlinks (Win7 EPERM safe)", async () => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "crewforge-trace-nosymlink-"));
+  const originalSymlinkSync = fsSync.symlinkSync;
+  (fsSync as unknown as { symlinkSync: typeof fsSync.symlinkSync }).symlinkSync = () => {
+    const err = new Error("EPERM: operation not permitted, symlink") as NodeJS.ErrnoException;
+    err.code = "EPERM";
+    throw err;
+  };
+  try {
+    const store = new TraceStore(workspace);
+    const event = store.append({ kind: "tool", action: "edit_file", correlationId: "win7-edit" });
+    assert.equal(event.action, "edit_file");
+    assert.equal(store.list({ correlationId: "win7-edit" }).length, 1);
+  } finally {
+    (fsSync as unknown as { symlinkSync: typeof fsSync.symlinkSync }).symlinkSync = originalSymlinkSync;
+    await fs.rm(workspace, { recursive: true, force: true });
+  }
 });

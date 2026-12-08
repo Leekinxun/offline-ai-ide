@@ -283,3 +283,11 @@
   --w7m-3c70f30b: #2d2f2a; /* color-mix(in srgb, var(--warning, #d49c32) 12%, var(--bg-secondary)) */
   --w7m-ebe119cf: #9d9e7f; /* color-mix(in srgb, var(--warning, #d49c32) 65%, var(--border-light)) */
 }
+
+/* Windows 7 / 8 software compositing (--disable-gpu): disable full-surface CPU Gaussian blur */
+html[data-legacy-windows="true"] *,
+html[data-legacy-windows="true"] *::before,
+html[data-legacy-windows="true"] *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}

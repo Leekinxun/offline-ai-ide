@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseGitStatusOutput, parseGitStatusV2Output, readGitStatus, scopeGitStatusEntries } from "./gitStatus.js";
+import { parseGitStatusOutput, parseGitStatusV2Output, readGitStatus, readGitStatusAsync, scopeGitStatusEntries } from "./gitStatus.js";
 
 test("parses tracked, untracked, renamed and conflicted Git changes", () => {
   const status = parseGitStatusOutput([
@@ -84,6 +84,10 @@ test("reads Git status relative to a selected subdirectory workspace", async () 
     const status = readGitStatus(workspace);
     assert.equal(status.isRepo, true);
     assert.deepEqual(status.entries.map((entry) => entry.path).sort(), ["new.ts", "tracked.ts"]);
+
+    const asyncStatus = await readGitStatusAsync(workspace);
+    assert.equal(asyncStatus.isRepo, true);
+    assert.deepEqual(asyncStatus.entries.map((entry) => entry.path).sort(), ["new.ts", "tracked.ts"]);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }

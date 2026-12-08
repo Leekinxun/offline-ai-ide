@@ -79,3 +79,13 @@ if (typeof (Promise as any).withResolvers !== "function") {
     return { promise, resolve, reject };
   };
 }
+
+// Mark Windows 7 / 8 / 8.1 (Windows NT 6.x) so CSS can disable CPU-heavy
+// backdrop-filter Gaussian blur when running under --disable-gpu software rendering.
+if (
+  typeof navigator !== "undefined" &&
+  typeof document !== "undefined" &&
+  /Windows NT 6\.[0-3]/i.test(navigator.userAgent)
+) {
+  document.documentElement.dataset.legacyWindows = "true";
+}

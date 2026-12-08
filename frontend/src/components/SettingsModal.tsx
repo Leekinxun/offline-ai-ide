@@ -519,23 +519,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [confirmation, onClose, passwordTarget, visible]);
 
+  const capabilitiesRequestIdRef = useRef(0);
+
   const loadSettings = useCallback(async () => {
+    const requestId = ++capabilitiesRequestIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const data = await adminSettings.fetchSettings();
+      if (capabilitiesRequestIdRef.current !== requestId) return;
       setSettings(data);
       setModelCapabilityError(null);
-      try {
-        setModelCapabilities(await adminSettings.fetchLlmCapabilities());
-      } catch (capabilityError) {
-        setModelCapabilities(null);
-        setModelCapabilityError(
-          capabilityError instanceof Error
-            ? capabilityError.message
-            : t("settings.failedToDetectModelCapabilities")
-        );
-      }
       setLlmForm(llmSettingsToForm(data.llm));
       setAppForm({
         uploadMaxFileSizeMb: String(data.app?.uploadMaxFileSizeMb || 250),
@@ -549,16 +543,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         serversJson: JSON.stringify(data.mcp?.servers || [], null, 2),
       });
       setAgentProfilesJson(JSON.stringify(data.agents || {}, null, 2));
+      // Probe external LLM capabilities in the background so opening Settings is instant.
+      void adminSettings
+        .fetchLlmCapabilities()
+        .then((capabilities) => {
+          if (capabilitiesRequestIdRef.current !== requestId) return;
+          setModelCapabilities(capabilities);
+          setModelCapabilityError(null);
+        })
+        .catch((capabilityError) => {
+          if (capabilitiesRequestIdRef.current !== requestId) return;
+          setModelCapabilities(null);
+          setModelCapabilityError(
+            capabilityError instanceof Error
+              ? capabilityError.message
+              : t("settings.failedToDetectModelCapabilities")
+          );
+        });
     } catch (e) {
+      if (capabilitiesRequestIdRef.current !== requestId) return;
       setError(e instanceof Error ? e.message : t("settings.failedToLoadSettings"));
     } finally {
-      setLoading(false);
+      if (capabilitiesRequestIdRef.current === requestId) {
+        setLoading(false);
+      }
     }
   }, [adminSettings, t]);
 
   useEffect(() => {
-    if (!visible || !isAdmin) return;
+    if (!visible || !isAdmin) {
+      capabilitiesRequestIdRef.current += 1;
+      return;
+    }
     void loadSettings();
+    return () => {
+      capabilitiesRequestIdRef.current += 1;
+    };
   }, [visible, isAdmin, loadSettings]);
 
   const allowedRootsText = useMemo(() => {

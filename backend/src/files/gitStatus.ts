@@ -1,6 +1,9 @@
-import { execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
+import { promisify } from "util";
+
+const execFileAsync = promisify(execFile);
 
 export type GitChangeKind = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
 
@@ -199,6 +202,49 @@ export function scopeGitStatusEntries(
       ...(previousPath ? { previousPath } : { previousPath: undefined }),
     }];
   });
+}
+
+export async function resolveGitWorkspaceContextAsync(workspaceDir: string): Promise<{
+  repoRoot: string;
+  workspacePrefix: string;
+}> {
+  const resolvedWorkspace = await fs.promises.realpath(path.resolve(workspaceDir));
+  const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: resolvedWorkspace,
+    encoding: "utf-8",
+    timeout: 10_000,
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true,
+  });
+  const repoRoot = await fs.promises.realpath(path.resolve(stdout.trim()));
+  const relative = path.relative(repoRoot, resolvedWorkspace);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error("Workspace is outside the Git repository");
+  }
+  return {
+    repoRoot,
+    workspacePrefix: relative.split(path.sep).join("/"),
+  };
+}
+
+export async function readGitStatusAsync(workspaceDir: string): Promise<GitStatusSnapshot> {
+  const { repoRoot, workspacePrefix } = await resolveGitWorkspaceContextAsync(workspaceDir);
+  const args = ["-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-z", "-uall"];
+  if (workspacePrefix) args.push("--", workspacePrefix);
+  const { stdout } = await execFileAsync("git", args, {
+    cwd: repoRoot,
+    encoding: "utf-8",
+    timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+  });
+  const parsed = parseGitStatusOutput(stdout);
+  return {
+    isRepo: true,
+    ...parsed,
+    entries: scopeGitStatusEntries(parsed.entries, workspacePrefix),
+    updatedAt: Date.now(),
+  };
 }
 
 export function readGitStatus(workspaceDir: string): GitStatusSnapshot {
