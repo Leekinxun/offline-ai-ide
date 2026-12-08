@@ -474,8 +474,8 @@ export function assertConcurrencyQuota(username: string): void {
 export function createActiveRun(input: ConstructorParameters<typeof ActiveChatRun>[0]): ActiveChatRun {
   const runKey = key(input.session.workspaceDir, input.recorder.conversationId);
   if (runs.has(runKey)) throw new Error("An AI run is already active in this conversation");
-  assertConcurrencyQuota(input.session.username);
   assertPrimaryWriteAvailable(input.session.workspaceDir, input.recorder.conversationId, input.recorder.snapshot().mode);
+  assertConcurrencyQuota(input.session.username);
   const run = new ActiveChatRun(input);
   runs.set(runKey, run);
   return run;

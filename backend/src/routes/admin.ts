@@ -1,5 +1,7 @@
 import { Router, Request, Response } from "express";
 import { sessionManager, UserSession } from "../auth/sessionManager.js";
+import { getConcurrencySnapshot } from "../chat/runCoordinator.js";
+import { getSubprocessPoolSnapshot } from "../agent/processSandbox.js";
 import {
   LlmSettingsValidationError,
   clearPluginOverride,
@@ -507,4 +509,19 @@ adminRouter.put("/llm", (req, res) => {
   } catch (error: any) {
     res.status(error instanceof LlmSettingsValidationError ? 400 : 500).json({ error: error.message });
   }
+});
+
+// GET /api/admin/concurrency — current multi-user run & subprocess pool telemetry
+adminRouter.get("/concurrency", (_req, res) => {
+  const runs = getConcurrencySnapshot();
+  const subprocesses = getSubprocessPoolSnapshot();
+  res.json({
+    activeRuns: runs.activeRunsGlobal,
+    maxConcurrentRunsGlobal: runs.maxConcurrentRunsGlobal,
+    maxConcurrentRunsPerUser: runs.maxConcurrentRunsPerUser,
+    activeRunsByUser: runs.activeRunsByUser,
+    activeSubprocesses: subprocesses.active,
+    queuedSubprocesses: subprocesses.queued,
+    maxConcurrentSubprocesses: subprocesses.limit,
+  });
 });

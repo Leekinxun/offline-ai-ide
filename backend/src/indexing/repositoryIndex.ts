@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { rgPath } from "@vscode/ripgrep";
 import { getDiagnostics } from "../diagnostics/service.js";
@@ -31,7 +32,8 @@ export type {
   RetrieveRepositoryContextOptions,
 } from "./types.js";
 
-const MAX_INDEXED_FILES = 250_000;
+const IS_LEGACY_WINDOWS = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
+const MAX_INDEXED_FILES = IS_LEGACY_WINDOWS ? 20_000 : 250_000;
 const MAX_CONTEXT_SNIPPET_LINES = 80;
 const TEST_PATH = /(?:^|\/)(?:__tests__|tests?|spec)(?:\/|$)|(?:^|\/)(?:test_[^/]+|[^/]+\.(?:test|spec))\.[^/]+$/i;
 const QUERY_STOPWORDS = new Set(["a", "an", "and", "as", "at", "by", "change", "definition", "for", "from", "in", "integration", "into", "of", "on", "or", "source", "test", "tests", "the", "through", "to", "unit", "update", "used", "with"]);
@@ -99,7 +101,7 @@ function isCanonicalLinkedWorktree(workspaceRoot: string, commonRoot: string, gi
 
 function gitInfoExcludePath(workspaceDir: string): string | null {
   try {
-    const options = { cwd: workspaceDir, encoding: "utf8" as const, timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"] };
+    const options = { cwd: workspaceDir, encoding: "utf8" as const, timeout: 10_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"] };
     const workspaceRoot = fs.realpathSync.native(workspaceDir);
     const commonText = execFileSync("git", ["-C", workspaceDir, "rev-parse", "--path-format=absolute", "--git-common-dir"], options).trim();
     const gitDirText = execFileSync("git", ["-C", workspaceDir, "rev-parse", "--path-format=absolute", "--git-dir"], options).trim();
@@ -142,7 +144,7 @@ function ignoreFingerprint(workspaceDir: string): string {
       "--glob=.ignore", "--glob=**/.ignore",
       "--glob=.rgignore", "--glob=**/.rgignore",
       "--glob=!.git", "--glob=!.history", "--glob=!.checkpoints", "--glob=!node_modules",
-    ], { cwd: workspaceDir, encoding: "buffer", timeout: 10_000, maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+    ], { cwd: workspaceDir, encoding: "buffer", timeout: 10_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
   } catch { output = Buffer.alloc(0); }
   const hash = crypto.createHash("sha256");
   for (const filePath of output.toString("utf8").split("\0").filter(Boolean).sort()) {
@@ -168,7 +170,7 @@ function filterGitIgnoredPaths(workspaceDir: string, paths: string[]): string[] 
   let output = Buffer.alloc(0);
   try {
     output = execFileSync("git", ["-C", workspaceDir, "check-ignore", "--no-index", "-z", "--stdin"], {
-      input, encoding: "buffer", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "ignore"],
+      input, encoding: "buffer", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
     });
   } catch (error) {
     const commandError = error as { status?: number | null; stdout?: Buffer | string };
@@ -183,7 +185,7 @@ function filterGitIgnoredPaths(workspaceDir: string, paths: string[]): string[] 
 function git(workspaceDir: string, args: string[]): string | null {
   try {
     return execFileSync("git", ["-C", workspaceDir, ...args], {
-      encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 8 * 1024 * 1024,
+      encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 8 * 1024 * 1024,
     }).trim();
   } catch { return null; }
 }
@@ -204,7 +206,7 @@ function listIndexablePaths(workspaceDir: string, prefix?: string): string[] {
     ...(prefix ? ["--", prefix] : []),
   ];
   let output: Buffer;
-  try { output = execFileSync(rgPath, args, { cwd: workspaceDir, encoding: "buffer", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }); }
+  try { output = execFileSync(rgPath, args, { cwd: workspaceDir, encoding: "buffer", timeout: 30_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }); }
   catch { return []; }
   const paths = output.toString("utf8").split("\0").filter(Boolean).map((value) => value.replace(/\\/g, "/"));
   const authorized = paths.filter((value) => evaluateContextPath(value).allowed);

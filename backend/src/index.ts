@@ -32,8 +32,6 @@ import { migrationsRouter } from "./routes/migrations.js";
 import { authMiddleware } from "./auth/middleware.js";
 import { getWsSession } from "./auth/middleware.js";
 import { handleChatWs } from "./ws/chat.js";
-import { getConcurrencySnapshot } from "./chat/runCoordinator.js";
-import { getSubprocessPoolSnapshot } from "./agent/processSandbox.js";
 import { handleTerminalWs, closeTerminalClient, stopTerminalSessionsForToken, stopTerminalSessionsForWorkspaceChange, recheckTerminalSessions, shutdownTerminalSessions } from "./ws/terminal.js";
 import { subscribeTeamAccessChanges } from "./team/teamManager.js";
 import { handleTeamWs } from "./ws/team.js";
@@ -89,19 +87,7 @@ app.use("/api/extension-policy", authMiddleware, extensionsPolicyRouter);
 app.use("/api/model-governance", authMiddleware, modelGovernanceRouter);
 app.use("/api/migrations", authMiddleware, migrationsRouter);
 app.get("/api/health", (_req, res) => {
-  const runs = getConcurrencySnapshot();
-  const subprocesses = getSubprocessPoolSnapshot();
-  res.json({
-    status: "ok",
-    concurrency: {
-      activeRuns: runs.activeRunsGlobal,
-      maxConcurrentRunsGlobal: runs.maxConcurrentRunsGlobal,
-      maxConcurrentRunsPerUser: runs.maxConcurrentRunsPerUser,
-      activeSubprocesses: subprocesses.active,
-      queuedSubprocesses: subprocesses.queued,
-      maxConcurrentSubprocesses: subprocesses.limit,
-    },
-  });
+  res.json({ status: "ok" });
 });
 
 // Static frontend files
@@ -137,6 +123,22 @@ app.get("*", (_req, res) => {
   }
 });
 
+// Express global error handler: prevent malformed JSON or uncaught sync route
+// exceptions from producing raw HTML stack traces or unstable responses.
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const isJsonSyntax = err && (err.type === "entity.parse.failed" || (err instanceof SyntaxError && "body" in err));
+  const status = isJsonSyntax ? 400 : (typeof err?.status === "number" && err.status >= 400 && err.status < 600 ? err.status : 500);
+  const message = isJsonSyntax ? "Invalid JSON request body" : (err?.message || "Internal server error");
+  if (process.env.CROWNFORGE_STARTUP_LOG) {
+    try {
+      fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [http:error] status=${status} ${String(err?.stack || message)}\n`, "utf8");
+    } catch { /* ignore log errors */ }
+  }
+  if (!res.headersSent) {
+    res.status(status).json({ error: message });
+  }
+});
+
 // HTTP + WebSocket server
 const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
@@ -159,41 +161,69 @@ subscribeTeamAccessChanges(() => recheckTerminalSessions());
 
 server.on("connection", (socket) => {
   connections.add(socket);
+  socket.on("error", () => { /* Ignore transient client TCP resets. */ });
   socket.on("close", () => connections.delete(socket));
 });
 
 server.on("upgrade", (request, socket, head) => {
-  if (handlePreviewUpgrade(request, socket, head)) return;
-  const url = request.url || "";
-  if (!url.startsWith("/ws/")) {
-    socket.destroy();
-    return;
-  }
+  socket.on("error", () => { /* Ignore transient upgrade socket resets. */ });
+  try {
+    if (handlePreviewUpgrade(request, socket, head)) return;
+    const url = request.url || "";
+    if (!url.startsWith("/ws/")) {
+      socket.destroy();
+      return;
+    }
 
-  if (new URL(url, "http://localhost").pathname === "/ws/mobile") {
-    const mobile = getMobileSessionFromUpgrade(request);
-    if (!mobile) {
+    let pathname = "";
+    try {
+      pathname = new URL(url, "http://localhost").pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname === "/ws/mobile") {
+      const mobile = getMobileSessionFromUpgrade(request);
+      if (!mobile) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        ws.on("error", () => { /* Guard against unhandled mobile WS error events. */ });
+        try {
+          handleMobileWs(ws, request, mobile);
+        } catch {
+          try { ws.close(1011, "Mobile stream error"); } catch { ws.terminate(); }
+        }
+      });
+      return;
+    }
+
+    const session = getWsSession(request);
+    if (!session) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
     }
-    wss.handleUpgrade(request, socket, head, (ws) => handleMobileWs(ws, request, mobile));
-    return;
-  }
 
-  const session = getWsSession(request);
-  if (!session) {
-    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-    socket.destroy();
-    return;
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit("connection", ws, request, session);
+    });
+  } catch {
+    try { socket.destroy(); } catch { /* ignore */ }
   }
-
-  wss.handleUpgrade(request, socket, head, (ws) => {
-    wss.emit("connection", ws, request, session);
-  });
 });
 
 wss.on("connection", (ws: WebSocket, req: any, session: UserSession) => {
+  ws.on("error", (err) => {
+    if (process.env.CROWNFORGE_STARTUP_LOG) {
+      try {
+        fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [ws:error] ${String(err?.message || err)}\n`, "utf8");
+      } catch { /* ignore log errors */ }
+    }
+  });
   const url = req.url || "";
   const sockets = desktopSockets.get(session.token) || new Set<WebSocket>();
   sockets.add(ws);
@@ -224,14 +254,23 @@ wss.on("connection", (ws: WebSocket, req: any, session: UserSession) => {
       fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [ws] connected ${url.split("?")[0]}\n`, "utf8");
     } catch { /* ignore log errors */ }
   }
-  if (url.startsWith("/ws/chat")) {
-    handleChatWs(ws, session);
-  } else if (url.startsWith("/ws/terminal")) {
-    handleTerminalWs(ws, session, { framed: new URL(req.url || "", "http://localhost").searchParams.get("protocol") === "2" });
-  } else if (url.startsWith("/ws/team")) {
-    handleTeamWs(ws, session);
-  } else {
-    ws.close();
+  try {
+    if (url.startsWith("/ws/chat")) {
+      handleChatWs(ws, session);
+    } else if (url.startsWith("/ws/terminal")) {
+      handleTerminalWs(ws, session, { framed: new URL(req.url || "", "http://localhost").searchParams.get("protocol") === "2" });
+    } else if (url.startsWith("/ws/team")) {
+      handleTeamWs(ws, session);
+    } else {
+      ws.close();
+    }
+  } catch (err: any) {
+    if (process.env.CROWNFORGE_STARTUP_LOG) {
+      try {
+        fs.appendFileSync(process.env.CROWNFORGE_STARTUP_LOG, `[${new Date().toISOString()}] [ws:handler-error] ${String(err?.stack || err)}\n`, "utf8");
+      } catch { /* ignore log errors */ }
+    }
+    try { ws.close(1011, "WebSocket handler error"); } catch { ws.terminate(); }
   }
 });
 

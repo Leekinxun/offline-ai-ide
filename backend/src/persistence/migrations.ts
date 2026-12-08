@@ -193,7 +193,7 @@ function backup(workspaceDir: string, file: string, relative: string, migrationI
   const backupRelative = path.join(".codex", "migrations", "backups", migrationId, relative);
   ensureSafeDirectory(workspaceDir, path.dirname(backupRelative).replace(/\\/g, "/"));
   const target = assertSafeFile(workspaceDir, path.join(workspaceDir, backupRelative)).file;
-  fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL); fs.chmodSync(target, 0o600); return backupRelative.replace(/\\/g, "/");
+  fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL); if (process.platform !== "win32") fs.chmodSync(target, 0o600); return backupRelative.replace(/\\/g, "/");
 }
 
 function readRegularNoSymlinkFile(workspaceDir: string, filePath: string, label: string): Buffer {

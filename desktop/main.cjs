@@ -429,6 +429,7 @@ async function runWorkbench() {
 
     guardWindow(mainWindow);
 
+    let rendererCrashCount = 0;
     mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
       appendStartupLog(`[renderer:did-fail-load] code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
     });
@@ -437,6 +438,12 @@ async function runWorkbench() {
       const exitCode = details && details.exitCode !== undefined ? details.exitCode : "unknown";
       appendStartupLog(`[renderer:gone] reason=${reason} exitCode=${exitCode}`);
       if (!quitting && reason !== "clean-exit") {
+        rendererCrashCount += 1;
+        if (rendererCrashCount <= 1 && mainWindow && !mainWindow.isDestroyed() && backendUrl) {
+          appendStartupLog(`[renderer:auto-reload] attempting recovery reload #${rendererCrashCount}`);
+          void mainWindow.loadURL(backendUrl).catch(() => {});
+          return;
+        }
         dialog.showErrorBox("CrownForge 页面进程异常退出", formatErrorWithLog(`渲染进程异常退出（${reason}, 代码 ${exitCode}）。`));
       }
     });
@@ -454,13 +461,38 @@ async function runWorkbench() {
       app.quit();
     });
 
-    activeBackend.exited.then((reason) => {
-      appendStartupLog(`[main:backend-exited] quitting=${quitting} reason=${reason}`);
-      if (!quitting) {
+    const recentBackendCrashTimestamps = [];
+    const watchBackendExit = (backendInstance) => {
+      backendInstance.exited.then(async (reason) => {
+        appendStartupLog(`[main:backend-exited] quitting=${quitting} reason=${reason}`);
+        if (quitting || backendInstance !== activeBackend) return;
+        const now = Date.now();
+        while (recentBackendCrashTimestamps.length > 0 && now - recentBackendCrashTimestamps[0] > 60_000) {
+          recentBackendCrashTimestamps.shift();
+        }
+        recentBackendCrashTimestamps.push(now);
+        if (recentBackendCrashTimestamps.length <= 2 && mainWindow && !mainWindow.isDestroyed()) {
+          appendStartupLog(`[main:auto-recover] restarting backend attempt=${recentBackendCrashTimestamps.length}`);
+          try {
+            backendUrl = await startBackend(data);
+            watchBackendExit(activeBackend);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              await mainWindow.loadURL(backendUrl);
+            }
+            return;
+          } catch (recoverError) {
+            const detail = recoverError && recoverError.message ? recoverError.message : String(recoverError);
+            appendStartupLog(`[main:auto-recover-failed] ${detail}`);
+            dialog.showErrorBox("CrownForge", formatErrorWithLog(`本地服务已停止且自动恢复失败（${detail}），请重新启动应用。`));
+            app.quit();
+            return;
+          }
+        }
         dialog.showErrorBox("CrownForge", formatErrorWithLog(`本地服务已停止（${reason}），请重新启动应用。`));
         app.quit();
-      }
-    });
+      });
+    };
+    watchBackendExit(activeBackend);
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
     appendStartupLog(`[main:startup-failed] ${error && error.stack ? error.stack : message}`);

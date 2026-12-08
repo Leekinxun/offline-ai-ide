@@ -174,28 +174,32 @@ authRouter.post("/session/window", authMiddleware, (req, res) => {
 
 // POST /api/auth/workspace/change
 authRouter.post("/workspace/change", authMiddleware, async (req, res) => {
-  const session = (req as any).userSession;
-  const { path: newPath } = req.body;
-  if (!newPath) {
-    return res.status(400).json({ error: "path required" });
-  }
-  const previousWorkspace = session.workspaceDir;
-  if (session.isolated) {
-    return res.status(403).json({ error: "Isolated Vibe windows are locked to their worktree" });
-  }
-  const result = session.isAdmin
-    ? sessionManager.changeWorkspace(session.token, newPath)
-    : sessionManager.changeWorkspaceWithinUserRoot(session.token, newPath);
-  if (!result) {
-    return res.status(403).json({ error: "Path not allowed" });
-  }
-  if (result.workspaceDir !== previousWorkspace && !sessionManager.hasOtherSessionAtWorkspace(previousWorkspace, session.token)) {
-    try { stopDiagnosticsSession(previousWorkspace); } catch { /* no active watcher */ }
-    if (getDebugSession(previousWorkspace)) {
-      try { await stopDebugSession(previousWorkspace); } catch { /* already stopped */ }
+  try {
+    const session = (req as any).userSession;
+    const { path: newPath } = req.body;
+    if (!newPath) {
+      return res.status(400).json({ error: "path required" });
     }
+    const previousWorkspace = session.workspaceDir;
+    if (session.isolated) {
+      return res.status(403).json({ error: "Isolated Vibe windows are locked to their worktree" });
+    }
+    const result = session.isAdmin
+      ? sessionManager.changeWorkspace(session.token, newPath)
+      : sessionManager.changeWorkspaceWithinUserRoot(session.token, newPath);
+    if (!result) {
+      return res.status(403).json({ error: "Path not allowed" });
+    }
+    if (result.workspaceDir !== previousWorkspace && !sessionManager.hasOtherSessionAtWorkspace(previousWorkspace, session.token)) {
+      try { stopDiagnosticsSession(previousWorkspace); } catch { /* no active watcher */ }
+      if (getDebugSession(previousWorkspace)) {
+        try { await stopDebugSession(previousWorkspace); } catch { /* already stopped */ }
+      }
+    }
+    return res.json(result);
+  } catch (error: any) {
+    return res.status(500).json({ error: error?.message || "Failed to change workspace" });
   }
-  res.json(result);
 });
 
 // POST /api/auth/workspace/pick

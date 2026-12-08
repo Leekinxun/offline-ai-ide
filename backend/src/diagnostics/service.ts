@@ -58,10 +58,14 @@ interface CommandResult {
 
 function run(command: string, args: string[], workspaceDir: string, input?: string): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, {
+    const isWindowsBatch = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command);
+    const spawnExecutable = isWindowsBatch ? (process.env.ComSpec || "cmd.exe") : command;
+    const spawnArgs = isWindowsBatch ? ["/d", "/c", command, ...args] : args;
+    const child = spawn(spawnExecutable, spawnArgs, {
       cwd: workspaceDir,
       stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";

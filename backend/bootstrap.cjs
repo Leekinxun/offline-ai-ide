@@ -61,10 +61,25 @@ process.on("unhandledRejection", (reason) => {
   console.error(`[CrewForge] Unhandled rejection: ${detail}`);
 });
 
+const TRANSIENT_IO_ERROR_CODES = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "ECANCELED",
+  "ERR_IPC_CHANNEL_CLOSED",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_WRITE_AFTER_END",
+]);
+
 process.on("uncaughtException", (error) => {
+  const code = error && typeof error === "object" ? error.code : undefined;
   const detail = error && (error.stack || error.message) ? String(error.stack || error.message) : String(error);
-  writeBootLog(`uncaughtException: ${detail}`);
+  writeBootLog(`uncaughtException(code=${code || "none"}): ${detail}`);
   console.error(`[CrewForge] Uncaught exception: ${detail}`);
+  if (typeof code === "string" && TRANSIENT_IO_ERROR_CODES.has(code)) {
+    // Transient socket/pipe resets on Windows must not terminate the local IDE backend.
+    return;
+  }
   // Flush and exit cleanly with code 1 instead of crashing silently.
   process.exit(1);
 });

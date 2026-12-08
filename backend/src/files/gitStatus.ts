@@ -159,7 +159,9 @@ export function resolveGitWorkspaceContext(workspaceDir: string): {
     cwd: resolvedWorkspace,
     encoding: "utf-8",
     timeout: 10_000,
+    maxBuffer: 4 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   }).trim()));
   const relative = path.relative(repoRoot, resolvedWorkspace);
   if (relative.startsWith("..") || path.isAbsolute(relative)) {
@@ -207,7 +209,9 @@ export function readGitStatus(workspaceDir: string): GitStatusSnapshot {
     cwd: repoRoot,
     encoding: "utf-8",
     timeout: 10_000,
+    maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   });
   const parsed = parseGitStatusOutput(output);
   return {

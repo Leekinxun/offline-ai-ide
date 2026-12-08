@@ -538,7 +538,17 @@ function replacePrivateSettingsFile(configPath: string, bytes: string): void {
   const temp = `${configPath}.${process.pid}.${Date.now()}.tmp`;
   writeExclusivePrivateFile(temp, bytes);
   try {
-    fs.renameSync(temp, configPath);
+    const maxAttempts = process.platform === "win32" ? 6 : 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(temp, configPath);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (attempt >= maxAttempts || !code || !["EPERM", "EBUSY", "EACCES"].includes(code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * 25);
+      }
+    }
     if (process.platform !== "win32") fs.chmodSync(configPath, 0o600);
   }
   catch (error) { try { fs.unlinkSync(temp); } catch { /* best effort cleanup */ } throw error; }
@@ -676,7 +686,7 @@ export const config = {
   ),
   maxConcurrentRunsPerUser: parsePositiveInteger(
     process.env.MAX_CONCURRENT_RUNS_PER_USER,
-    2
+    process.env.NODE_ENV === "production" && process.env.CREWFORGE_DESKTOP !== "1" ? 2 : 6
   ),
   maxConcurrentSubprocesses: parsePositiveInteger(
     process.env.MAX_CONCURRENT_SUBPROCESSES,

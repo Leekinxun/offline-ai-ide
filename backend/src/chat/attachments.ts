@@ -85,7 +85,7 @@ function ensurePrivateDirectory(directory: string): void {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   assertPlainDirectory(directory);
-  fs.chmodSync(directory, 0o700);
+  if (process.platform !== "win32") fs.chmodSync(directory, 0o700);
 }
 
 /** The desktop host puts APP_SETTINGS_CONFIG inside its per-user data directory. */

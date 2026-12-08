@@ -292,7 +292,17 @@ export class SessionManager {
       } finally {
         fs.closeSync(fd);
       }
-      fs.renameSync(tempPath, this.configPath);
+      const maxAttempts = process.platform === "win32" ? 6 : 1;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          fs.renameSync(tempPath, this.configPath);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (attempt >= maxAttempts || !code || !["EPERM", "EBUSY", "EACCES"].includes(code)) throw error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * 25);
+        }
+      }
       this.configRevision += 1;
     } finally {
       if (fs.existsSync(tempPath)) fs.rmSync(tempPath, { force: true });
