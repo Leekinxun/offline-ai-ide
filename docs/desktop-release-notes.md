@@ -1,4 +1,4 @@
-# CrownForge remote desktop preview · v1.1.1
+# CrownForge remote desktop preview · v1.1.2
 
 The desktop app now connects to an existing CrownForge server and loads the same
 frontend used by the browser. Enter a server root URL, sign in with your server
@@ -14,10 +14,10 @@ account, and use the server's projects, terminals, Agent runs, and history.
 
 | Operating system | Installer asset |
 | --- | --- |
-| macOS 13+ · Apple silicon | `CrownForge-1.1.1-mac-arm64.dmg` |
-| macOS 13+ · Intel | `CrownForge-1.1.1-mac-x64.dmg` |
-| Windows 10/11 · x64 | `CrownForge-1.1.1-win-x64.exe` |
-| Windows 7 SP1 · x64 | `CrownForge-Win7-1.1.1-x64.exe` |
+| macOS 13+ · Apple silicon | `CrownForge-1.1.2-mac-arm64.dmg` |
+| macOS 13+ · Intel | `CrownForge-1.1.2-mac-x64.dmg` |
+| Windows 10/11 · x64 | `CrownForge-1.1.2-win-x64.exe` |
+| Windows 7 SP1 · x64 | `CrownForge-Win7-1.1.2-x64.exe` |
 
 When published, download an installer or ZIP and its matching `.sha256` file
 from the same release. Use `shasum -a 256 -c <installer>.sha256` on macOS, or
@@ -37,7 +37,7 @@ also be checked on that OS.
 
 ---
 
-# CrownForge 远程桌面预览版 · v1.1.1
+# CrownForge 远程桌面预览版 · v1.1.2
 
 桌面端现在连接已有的 CrownForge 服务器，加载与浏览器完全相同的前端。
 填写服务器根地址，使用服务器账号登录，即可访问服务器上的项目、终端、

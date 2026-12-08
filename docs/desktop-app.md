@@ -1,4 +1,4 @@
-# CrownForge remote desktop client · v1.1.1 preview
+# CrownForge remote desktop client · v1.1.2 preview
 
 The browser and desktop client connect to the same CrownForge server and load
 that server's frontend. Projects, Git, terminals, Agent runs, model access, MCP,
