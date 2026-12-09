@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
 import { spawn, spawnSync } from "child_process";
-import { StringDecoder } from "node:string_decoder";
+import { createConsoleStreamDecoder } from "../utils/consoleEncoding.js";
 import { isSamePath, sessionManager, type UserSession } from "../auth/sessionManager.js";
 import { TerminalSessions, TerminalSessionError, type TerminalProcess, type TerminalSocket, type TerminalAttach } from "../run/terminalSessions.js";
 import { canWriteActiveWorkspace } from "../team/sessionBridge.js";
@@ -28,6 +28,8 @@ export function terminalEnvironment(platform: NodeJS.Platform = process.platform
   if (platform === "win32") {
     const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
     env.PATH ||= process.env.Path || `${systemRoot}\\System32;${systemRoot}`;
+    env.PYTHONIOENCODING ||= "utf-8";
+    env.PYTHONUTF8 ||= "1";
   } else {
     env.PATH ||= "/usr/bin:/bin";
   }
@@ -269,7 +271,7 @@ function launchFallback(workspaceDir: string): TerminalProcess {
       }
     } catch { /* metadata can arrive in more than one chunk */ }
   });
-  const stdoutDecoder = new StringDecoder("utf8"); const stderrDecoder = new StringDecoder("utf8");
+  const stdoutDecoder = createConsoleStreamDecoder(); const stderrDecoder = createConsoleStreamDecoder();
   let dataListener: ((data: string) => void) | undefined;
   let windowsLineBuffer = "";
   proc.stdin?.on("error", () => { /* exit/input race is reported by the child exit */ });

@@ -122,7 +122,7 @@ const TerminalInstance: React.FC<TerminalInstanceProps> = ({
         brightCyan: "#70d7ff",
         brightWhite: "#ffffff",
       },
-      fontFamily: "'SF Mono', 'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "'SF Mono', 'Menlo', 'Monaco', 'Consolas', 'Courier New', 'Microsoft YaHei', monospace",
       fontSize: 13,
       lineHeight: 1.4,
       cursorBlink: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,

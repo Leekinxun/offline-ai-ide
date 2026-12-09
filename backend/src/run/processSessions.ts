@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { StringDecoder } from "node:string_decoder";
+import { createConsoleStreamDecoder } from "../utils/consoleEncoding.js";
 import { discoverRunTasks, resolveRunTaskExecution } from "./service.js";
 import { prepareWorkspaceProcess, type WorkspaceFilesystemGrant, type ProcessResourceLimits } from "../agent/processSandbox.js";
 import { defaultAgentShellLimits } from "../agent/shell.js";
@@ -254,7 +254,7 @@ function startManagedSession(input: StartOptions): ProcessSessionSummary {
     try { input.onOutput?.(event); } catch { terminate(live, "failed"); }
     if (!live.save) { live.save = setTimeout(() => { live.save = undefined; try { persist(record); } catch { terminate(live, "failed"); } }, 250); live.save.unref(); }
   };
-  const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+  const decoders = { stdout: createConsoleStreamDecoder(), stderr: createConsoleStreamDecoder() };
   // A failed write also emits an error event. Keep a listener for the complete
   // stream lifetime so an exit race cannot become an uncaught backend error.
   child.stdin?.on("error", (error) => {

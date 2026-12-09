@@ -2,7 +2,7 @@ import childProcess, { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { createConsoleStreamDecoder, type ConsoleTextDecoder } from "../utils/consoleEncoding.js";
 import { redactSecrets } from "./secretRedaction.js";
 import { BoundedOutputBuffer } from "./outputTruncation.js";
 import { config } from "../config.js";
@@ -687,8 +687,8 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
 
     const outputBuffer = new BoundedOutputBuffer(maxOutputBytes);
     const streamCallback = options.onOutputChunk;
-    const stdoutDecoder = streamCallback ? new StringDecoder("utf8") : undefined;
-    const stderrDecoder = streamCallback ? new StringDecoder("utf8") : undefined;
+    const stdoutDecoder = streamCallback ? createConsoleStreamDecoder() : undefined;
+    const stderrDecoder = streamCallback ? createConsoleStreamDecoder() : undefined;
     let pendingStream = "";
     let streamFlushTimer: NodeJS.Timeout | undefined;
     const STREAM_FLUSH_MS = 150;
@@ -704,7 +704,7 @@ export async function runWorkspaceProcess(options: WorkspaceProcessOptions): Pro
       if (!payload) return;
       try { streamCallback(payload); } catch { /* live preview callback must not break execution */ }
     };
-    const pushStreamChunk = (decoder: StringDecoder | undefined, chunk: Buffer) => {
+    const pushStreamChunk = (decoder: ConsoleTextDecoder | undefined, chunk: Buffer) => {
       if (!decoder || !streamCallback) return;
       const text = decoder.write(chunk);
       if (!text) return;

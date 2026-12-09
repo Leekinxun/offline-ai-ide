@@ -1,3 +1,5 @@
+import { decodeConsoleBuffer } from "../utils/consoleEncoding.js";
+
 /**
  * Utilities for bounded head+tail truncation so long build/test outputs preserve
  * both initial context and trailing error summaries/stack traces.
@@ -103,10 +105,10 @@ export class BoundedOutputBuffer {
   toString(): string {
     if (!this.truncated) {
       const all = this.tailChunks.length ? [...this.headChunks, ...this.tailChunks] : this.headChunks;
-      return Buffer.concat(all).toString("utf8");
+      return decodeConsoleBuffer(Buffer.concat(all));
     }
-    const head = Buffer.concat(this.headChunks).toString("utf8");
-    const tail = Buffer.concat(this.tailChunks).toString("utf8");
+    const head = decodeConsoleBuffer(Buffer.concat(this.headChunks));
+    const tail = decodeConsoleBuffer(Buffer.concat(this.tailChunks));
     const omittedBytes = Math.max(0, this.totalBytes - this.headBytes - this.tailBytes);
     const marker = `\n... [truncated ${omittedBytes} bytes; showing head and tail] ...\n`;
     const combined = `${head}${marker}${tail}`;
