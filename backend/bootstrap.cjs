@@ -15,39 +15,52 @@ function writeBootLog(message) {
 }
 
 function prependBundledToolsToPath() {
-  const candidates = [
-    path.join(__dirname, "vendor", "git", "cmd"),
-    path.join(__dirname, "node_modules", "@vscode", "ripgrep", "bin"),
-  ];
-  const existing = candidates.filter((dir) => {
+  const existingDirs = (dirs) => dirs.filter((dir) => {
     try {
       return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
     } catch {
       return false;
     }
   });
-  if (existing.length === 0) return;
+  const prependDirs = existingDirs([
+    path.join(__dirname, "vendor", "git", "cmd"),
+    path.join(__dirname, "node_modules", "@vscode", "ripgrep", "bin"),
+  ]);
+  const appendDirs = existingDirs([
+    path.join(__dirname, "vendor", "python"),
+    path.join(__dirname, "vendor", "python", "Scripts"),
+  ]);
+  if (prependDirs.length === 0 && appendDirs.length === 0) return;
 
   const gitExe = path.join(__dirname, "vendor", "git", "cmd", "git.exe");
   if (fs.existsSync(gitExe)) {
     process.env.CROWNFORGE_BUNDLED_GIT = gitExe;
   }
+  const pythonExe = path.join(__dirname, "vendor", "python", "python.exe");
+  if (fs.existsSync(pythonExe)) {
+    process.env.CROWNFORGE_BUNDLED_PYTHON = pythonExe;
+  }
 
   const currentPath = process.env.PATH || process.env.Path || "";
+  const normalizeEntry = (entry) => (process.platform === "win32" ? entry.toLowerCase() : entry);
   const currentEntries = new Set(
     currentPath
       .split(path.delimiter)
       .filter(Boolean)
-      .map((entry) => (process.platform === "win32" ? entry.toLowerCase() : entry)),
+      .map(normalizeEntry),
   );
-  const toPrepend = existing.filter(
-    (dir) => !currentEntries.has(process.platform === "win32" ? dir.toLowerCase() : dir),
-  );
-  if (toPrepend.length > 0) {
-    const nextPath = currentPath ? `${toPrepend.join(path.delimiter)}${path.delimiter}${currentPath}` : toPrepend.join(path.delimiter);
-    process.env.PATH = nextPath;
+  const toPrepend = prependDirs.filter((dir) => !currentEntries.has(normalizeEntry(dir)));
+  for (const dir of toPrepend) currentEntries.add(normalizeEntry(dir));
+  const toAppend = appendDirs.filter((dir) => !currentEntries.has(normalizeEntry(dir)));
+  if (toPrepend.length > 0 || toAppend.length > 0) {
+    const parts = [
+      ...toPrepend,
+      ...(currentPath ? [currentPath] : []),
+      ...toAppend,
+    ];
+    process.env.PATH = parts.join(path.delimiter);
   }
-  writeBootLog(`bundled-tools: ${existing.join(", ")}`);
+  writeBootLog(`bundled-tools: prepend=[${prependDirs.join(", ")}] append=[${appendDirs.join(", ")}]`);
 }
 
 process.on("warning", (warning) => {

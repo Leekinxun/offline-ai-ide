@@ -63,18 +63,28 @@ test("launchBackend includes stderr summary and forwards logs on early exit", as
   assert.ok(logs.some((line) => line.includes("BOOM_WIN7_DIAGNOSTIC")));
 });
 
-test("mergeBundledToolPath prepends bundled MinGit cmd dir and sets CROWNFORGE_BUNDLED_GIT", (t) => {
+test("mergeBundledToolPath prepends MinGit and appends bundled Python as fallback", (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "crownforge-gitpath-test-"));
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
   const gitCmdDir = path.join(tempDir, "vendor", "git", "cmd");
+  const pythonDir = path.join(tempDir, "vendor", "python");
+  const pythonScriptsDir = path.join(pythonDir, "Scripts");
   fs.mkdirSync(gitCmdDir, { recursive: true });
+  fs.mkdirSync(pythonScriptsDir, { recursive: true });
   const gitExe = path.join(gitCmdDir, "git.exe");
+  const pythonExe = path.join(pythonDir, "python.exe");
   fs.writeFileSync(gitExe, "stub", "utf8");
+  fs.writeFileSync(pythonExe, "stub", "utf8");
 
-  const env = { Path: "/usr/bin" };
+  const env = { Path: "/system/python/bin" };
   mergeBundledToolPath(env, path.join(tempDir, "bootstrap.cjs"));
   assert.equal(env.CROWNFORGE_BUNDLED_GIT, gitExe);
-  assert.ok(env.Path.startsWith(gitCmdDir));
+  assert.equal(env.CROWNFORGE_BUNDLED_PYTHON, pythonExe);
+  const segments = env.Path.split(path.delimiter);
+  assert.equal(segments[0], gitCmdDir);
+  assert.equal(segments[1], "/system/python/bin");
+  assert.equal(segments[2], pythonDir);
+  assert.equal(segments[3], pythonScriptsDir);
   assert.equal(env.PATH, undefined);
 });
 

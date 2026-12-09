@@ -20,39 +20,53 @@ function formatExitCodeDetail(code, signal) {
 
 function mergeBundledToolPath(env, bootstrapPath) {
   const backendDir = path.dirname(bootstrapPath);
-  const candidates = [
-    path.join(backendDir, "vendor", "git", "cmd"),
-    path.join(backendDir, "node_modules", "@vscode", "ripgrep", "bin"),
-  ];
-  const existing = candidates.filter((dir) => {
+  const existingDirs = (dirs) => dirs.filter((dir) => {
     try {
       return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
     } catch {
       return false;
     }
   });
-  if (existing.length === 0) return;
+  const prependDirs = existingDirs([
+    path.join(backendDir, "vendor", "git", "cmd"),
+    path.join(backendDir, "node_modules", "@vscode", "ripgrep", "bin"),
+  ]);
+  // Priority 1: system Python takes precedence when installed; bundled Python is
+  // appended to the end of PATH as an automatic fallback when host Python is absent.
+  const appendDirs = existingDirs([
+    path.join(backendDir, "vendor", "python"),
+    path.join(backendDir, "vendor", "python", "Scripts"),
+  ]);
+  if (prependDirs.length === 0 && appendDirs.length === 0) return;
 
   const gitExe = path.join(backendDir, "vendor", "git", "cmd", "git.exe");
   if (fs.existsSync(gitExe)) {
     env.CROWNFORGE_BUNDLED_GIT = gitExe;
   }
+  const pythonExe = path.join(backendDir, "vendor", "python", "python.exe");
+  if (fs.existsSync(pythonExe)) {
+    env.CROWNFORGE_BUNDLED_PYTHON = pythonExe;
+  }
 
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") || "PATH";
   const currentPath = env[pathKey] || "";
+  const normalizeEntry = (entry) => (process.platform === "win32" ? entry.toLowerCase() : entry);
   const currentEntries = new Set(
     currentPath
       .split(path.delimiter)
       .filter(Boolean)
-      .map((entry) => (process.platform === "win32" ? entry.toLowerCase() : entry)),
+      .map(normalizeEntry),
   );
-  const toPrepend = existing.filter(
-    (dir) => !currentEntries.has(process.platform === "win32" ? dir.toLowerCase() : dir),
-  );
-  if (toPrepend.length > 0) {
-    env[pathKey] = currentPath
-      ? `${toPrepend.join(path.delimiter)}${path.delimiter}${currentPath}`
-      : toPrepend.join(path.delimiter);
+  const toPrepend = prependDirs.filter((dir) => !currentEntries.has(normalizeEntry(dir)));
+  for (const dir of toPrepend) currentEntries.add(normalizeEntry(dir));
+  const toAppend = appendDirs.filter((dir) => !currentEntries.has(normalizeEntry(dir)));
+  if (toPrepend.length > 0 || toAppend.length > 0) {
+    const parts = [
+      ...toPrepend,
+      ...(currentPath ? [currentPath] : []),
+      ...toAppend,
+    ];
+    env[pathKey] = parts.join(path.delimiter);
   }
 }
 
@@ -137,7 +151,7 @@ function launchBackend({
 
   logLine(
     "spawn",
-    `execPath=${process.execPath} args=${JSON.stringify(nodeArgs)} legacyWindows=${isLegacyWindows} timeoutMs=${timeoutMs} bundledGit=${env.CROWNFORGE_BUNDLED_GIT || "none"}`,
+    `execPath=${process.execPath} args=${JSON.stringify(nodeArgs)} legacyWindows=${isLegacyWindows} timeoutMs=${timeoutMs} bundledGit=${env.CROWNFORGE_BUNDLED_GIT || "none"} bundledPython=${env.CROWNFORGE_BUNDLED_PYTHON || "none"}`,
   );
 
   const child = spawn(process.execPath, nodeArgs, {

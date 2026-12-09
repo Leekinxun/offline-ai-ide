@@ -97,6 +97,68 @@ if (target === "win7-x64") {
   if (!fs.existsSync(stagedGitExe)) {
     throw new Error(`Bundled Windows 7 git.exe is missing: ${stagedGitExe}`);
   }
+
+  // Bundle official Python 3.8.10 (64-bit embeddable) — the last official python.org
+  // release with native Windows 7 SP1 support — plus Py38-compatible pip/setuptools/wheel.
+  const pythonArchive = ensureVerifiedArchive({
+    name: "python-3.8.10-embed-amd64.zip",
+    url: "https://www.python.org/ftp/python/3.8.10/python-3.8.10-embed-amd64.zip",
+    sha256: "abbe314e9b41603dde0a823b76f5bbbe17b3de3e5ac4ef06b759da5466711271",
+  });
+  const pythonDir = path.join(stageDir, "backend", "vendor", "python");
+  const pythonSitePackages = path.join(pythonDir, "Lib", "site-packages");
+  const pythonScriptsDir = path.join(pythonDir, "Scripts");
+  fs.mkdirSync(pythonSitePackages, { recursive: true });
+  fs.mkdirSync(pythonScriptsDir, { recursive: true });
+  run(tarCmd, ["-xf", pythonArchive, "-C", pythonDir], desktopDir);
+
+  const stagedPythonExe = path.join(pythonDir, "python.exe");
+  if (!fs.existsSync(stagedPythonExe)) {
+    throw new Error(`Bundled Windows 7 python.exe is missing: ${stagedPythonExe}`);
+  }
+  fs.copyFileSync(stagedPythonExe, path.join(pythonDir, "python3.exe"));
+  fs.writeFileSync(
+    path.join(pythonDir, "python38._pth"),
+    ["python38.zip", ".", "Lib\\site-packages", "import site", ""].join("\r\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(pythonSitePackages, "sitecustomize.py"),
+    [
+      "import sys",
+      "",
+      'if "" not in sys.path and not getattr(sys.flags, "isolated", 0):',
+      '    sys.path.insert(0, "")',
+      "",
+    ].join("\r\n"),
+    "utf8",
+  );
+
+  for (const wheel of [
+    {
+      name: "pip-25.0.1-py3-none-any.whl",
+      url: "https://files.pythonhosted.org/packages/c9/bc/b7db44f5f39f9d0494071bddae6880eb645970366d0a200022a1a93d57f5/pip-25.0.1-py3-none-any.whl",
+      sha256: "c46efd13b6aa8279f33f2864459c8ce587ea6a1a59ee20de055868d8f7688f7f",
+    },
+    {
+      name: "setuptools-75.3.0-py3-none-any.whl",
+      url: "https://files.pythonhosted.org/packages/90/12/282ee9bce8b58130cb762fbc9beabd531549952cac11fc56add11dcb7ea0/setuptools-75.3.0-py3-none-any.whl",
+      sha256: "f2504966861356aa38616760c0f66568e535562374995367b4e69c7143cf6bcd",
+    },
+    {
+      name: "wheel-0.45.1-py3-none-any.whl",
+      url: "https://files.pythonhosted.org/packages/0b/2c/87f3254fd8ffd29e4c02732eee68a83a1d3c346ae39bc6822dcbcb697f2b/wheel-0.45.1-py3-none-any.whl",
+      sha256: "708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248",
+    },
+  ]) {
+    const wheelArchive = ensureVerifiedArchive(wheel);
+    run(tarCmd, ["-xf", wheelArchive, "-C", pythonSitePackages], desktopDir);
+  }
+
+  const pipShim = '@echo off\r\n"%~dp0..\\python.exe" -m pip %*\r\n';
+  for (const shimName of ["pip.cmd", "pip3.cmd", "pip3.8.cmd"]) {
+    fs.writeFileSync(path.join(pythonScriptsDir, shimName), pipShim, "utf8");
+  }
 }
 const stagedRipgrepBin = path.join(stageDir, "backend", "node_modules", "@vscode", "ripgrep", "bin", target.startsWith("win") ? "rg.exe" : "rg");
 let ripgrepPath = stagedRipgrepBin;
@@ -168,7 +230,7 @@ const config = {
   directories: { output: path.join(rootDir, "desktop-dist", target) },
   files: ["main.cjs", "backend.cjs", "preload.cjs", "preferences.cjs", "bridge-policy.cjs", "package.json"],
   extraResources: [
-    { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "vendor/git/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
+    { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "vendor/git/**/*", "vendor/python/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
     { from: path.join(stageDir, "backend", "node_modules"), to: "backend/node_modules", filter: ["**/*", "!**/.bin/**"] },
     { from: path.join(stageDir, "frontend"), to: "frontend" },
     { from: path.join(stageDir, "plugins"), to: "plugins" },
@@ -207,6 +269,16 @@ if (target === "win7-x64") {
   if (!fs.existsSync(rgExe)) throw new Error(`Windows 7 rg.exe is missing: ${rgExe}`);
   const gitExe = path.join(packageResources, "backend", "vendor", "git", "cmd", "git.exe");
   if (!fs.existsSync(gitExe)) throw new Error(`Windows 7 bundled git.exe is missing: ${gitExe}`);
+  for (const relativePythonFile of [
+    "backend/vendor/python/python.exe",
+    "backend/vendor/python/python3.exe",
+    "backend/vendor/python/python38._pth",
+    "backend/vendor/python/Scripts/pip.cmd",
+    "backend/vendor/python/Lib/site-packages/pip/__init__.py",
+  ]) {
+    const item = path.join(packageResources, relativePythonFile);
+    if (!fs.existsSync(item)) throw new Error(`Windows 7 bundled Python asset is missing: ${item}`);
+  }
 }
 if (codexRuntime) verifyCodexRuntime(path.join(packageResources, "backend/vendor/codex", `win-${targetArch}`), targetArch);
 for (const name of fs.readdirSync(config.directories.output)) {
