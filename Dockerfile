@@ -40,6 +40,20 @@ COPY backend/ .
 RUN npm run build
 
 # ============================================================
+# Stage 2.5: Build Rust core sidecar (crownforge-core)
+# ============================================================
+FROM rust:1-slim-bookworm AS rust-core-builder
+
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's|http://deb.debian.org|http://mirror.sg.gs|g' /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+WORKDIR /build/core-rs
+COPY core-rs/Cargo.toml core-rs/Cargo.lock ./
+COPY core-rs/crates ./crates
+RUN cargo build --release --locked -p core-daemon --bin crownforge-core
+
+# ============================================================
 # Stage 3: Runtime — Node.js + Conda + tools
 # ============================================================
 FROM node:20-slim
@@ -115,6 +129,10 @@ RUN export TARGETARCH=${TARGETARCH:-$(uname -m)}; \
 COPY --from=backend-builder /build/backend/dist ./dist
 COPY --from=backend-builder /build/backend/node_modules ./node_modules
 COPY --from=backend-builder /build/backend/package.json .
+
+# Copy Rust core sidecar binary (file/watch/search/SQLite index engine)
+COPY --from=rust-core-builder /build/core-rs/target/release/crownforge-core ./vendor/core/crownforge-core
+RUN chmod 0755 ./vendor/core/crownforge-core
 
 # Copy built frontend
 COPY --from=frontend-builder /build/frontend/dist ./static

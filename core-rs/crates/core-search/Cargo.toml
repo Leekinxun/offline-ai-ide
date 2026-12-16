@@ -1,0 +1,13 @@
+[package]
+name = "core-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-fs = { path = "../core-fs" }
+core-protocol = { path = "../core-protocol" }
+dunce.workspace = true
+globset.workspace = true
+ignore.workspace = true
+regex.workspace = true

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { safePath } from "../utils/safePath.js";
 import { searchWorkspace } from "../files/workspaceSearch.js";
+import { rustCoreClient } from "../core/rustCoreClient.js";
 import {
   evaluateContextPath,
   readAuthorizedWorkspaceFile,
@@ -177,6 +178,28 @@ async function findFiles(
   const scope = normalizeToolPath(args.path);
   const fullScope = ensureDirectory(workspaceDir, scope);
   const maxResults = limit(args.max_results);
+
+  try {
+    const rustFound = await rustCoreClient.findFiles(
+      {
+        workspaceDir,
+        pattern,
+        scopePath: scope === "." ? undefined : scope,
+        maxResults,
+        enforceContentPolicy: true,
+      },
+      signal,
+    );
+    if (rustFound) {
+      return encodeBoundedJson({ results: rustFound.files, truncated: rustFound.truncated });
+    }
+  } catch (err: any) {
+    if (signal?.aborted || err?.name === "AbortError") {
+      throw new Error("Operation cancelled");
+    }
+    // Fall back to Node traversal on sidecar transport error.
+  }
+
   const matcher = globToRegExp(pattern);
   const results: string[] = [];
   let truncated = false;

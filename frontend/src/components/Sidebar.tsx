@@ -24,6 +24,8 @@ import {
 import type {
   CopyEntryResult,
   MoveEntryResult,
+  QuickOpenEntry,
+  QuickOpenResponse,
   UploadEntriesError,
   UploadEntriesOptions,
   UploadProgress,
@@ -36,6 +38,14 @@ import { useModalDialogFocus } from "./useModalDialogFocus";
 
 interface SidebarProps {
   tree: FileNode[];
+  expandedDirs?: Set<string>;
+  loadingDirs?: Set<string>;
+  onToggleExpandDir?: (dirPath: string, expanded?: boolean) => Promise<void>;
+  onLoadMoreDir?: (dirPath: string, nextCursor: number) => Promise<void>;
+  onQuickOpenFiles?: (
+    query: string,
+    options?: { limit?: number; includeDirectories?: boolean; signal?: AbortSignal }
+  ) => Promise<QuickOpenResponse>;
   activeFilePath: string | null;
   visible: boolean;
   onFileSelect: (path: string) => void;
@@ -143,6 +153,71 @@ function filterTree(
   });
 }
 
+function buildTreeFromQuickOpenEntries(
+  entries: readonly QuickOpenEntry[],
+  contentMatchPaths: ReadonlySet<string>
+): FileNode[] {
+  const roots: FileNode[] = [];
+  const dirMap = new Map<string, FileNode>();
+  const addedPaths = new Set<string>();
+
+  const ensureDir = (dirPath: string): FileNode => {
+    const existing = dirMap.get(dirPath);
+    if (existing) return existing;
+    const parts = dirPath.split("/");
+    const name = parts[parts.length - 1];
+    const node: FileNode = { name, path: dirPath, type: "directory", children: [], loaded: true };
+    dirMap.set(dirPath, node);
+    addedPaths.add(dirPath);
+    if (parts.length === 1) {
+      roots.push(node);
+    } else {
+      const parent = ensureDir(parts.slice(0, -1).join("/"));
+      parent.children = parent.children || [];
+      parent.children.push(node);
+    }
+    return node;
+  };
+
+  const insertPath = (relPath: string, type: "file" | "directory") => {
+    if (!relPath || addedPaths.has(relPath)) return;
+    if (type === "directory") {
+      ensureDir(relPath);
+      return;
+    }
+    addedPaths.add(relPath);
+    const parts = relPath.split("/");
+    const name = parts[parts.length - 1];
+    const fileNode: FileNode = { name, path: relPath, type: "file" };
+    if (parts.length === 1) {
+      roots.push(fileNode);
+    } else {
+      const parent = ensureDir(parts.slice(0, -1).join("/"));
+      parent.children = parent.children || [];
+      parent.children.push(fileNode);
+    }
+  };
+
+  for (const entry of entries) {
+    insertPath(entry.path, entry.type);
+  }
+  for (const matchPath of contentMatchPaths) {
+    insertPath(matchPath, "file");
+  }
+
+  const sortRecursive = (nodes: FileNode[]) => {
+    nodes.sort((a, b) => {
+      if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+    for (const node of nodes) {
+      if (node.children?.length) sortRecursive(node.children);
+    }
+  };
+  sortRecursive(roots);
+  return roots;
+}
+
 function countTreeNodes(nodes: FileNode[]): { files: number; folders: number } {
   return nodes.reduce(
     (counts, node) => {
@@ -214,6 +289,11 @@ function resolveAbsoluteWorkspacePath(workspaceDir: string, relativePath: string
 
 export const Sidebar: React.FC<SidebarProps> = ({
   tree,
+  expandedDirs,
+  loadingDirs,
+  onToggleExpandDir,
+  onLoadMoreDir,
+  onQuickOpenFiles,
   activeFilePath,
   visible,
   onFileSelect,
@@ -272,6 +352,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [multiSelectEnabled, setMultiSelectEnabled] = useState(false);
   const [treeQuery, setTreeQuery] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
+  const [quickOpenMatches, setQuickOpenMatches] = useState<QuickOpenEntry[] | null>(null);
   const [contentMatchPaths, setContentMatchPaths] = useState<Set<string>>(() => new Set());
   const [contentSearchState, setContentSearchState] = useState<"idle" | "loading" | "error">("idle");
   const [rootDropActive, setRootDropActive] = useState(false);
@@ -368,10 +449,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setSelectedPaths([]);
     setMultiSelectEnabled(false);
     setTreeQuery("");
+    setQuickOpenMatches(null);
     setContentMatchPaths(new Set());
     setContentSearchState("idle");
     setClipboardItem(null);
   }, [workspaceDir]);
+
+  useEffect(() => {
+    const query = treeQuery.trim();
+    if (!visible || !query || !onQuickOpenFiles) {
+      setQuickOpenMatches(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await onQuickOpenFiles(query, {
+          limit: 150,
+          includeDirectories: true,
+          signal: controller.signal,
+        });
+        if (active) setQuickOpenMatches(res.entries);
+      } catch {
+        if (active && !controller.signal.aborted) setQuickOpenMatches(null);
+      }
+    }, 120);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [onQuickOpenFiles, treeQuery, visible]);
 
   useEffect(() => {
     const query = treeQuery.trim();
@@ -1058,10 +1167,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [folderBrowser, fetchDirectories]);
 
   const workspaceName = workspaceDir.split(/[\\/]/).filter(Boolean).pop() || workspaceDir;
-  const filteredTree = useMemo(
-    () => filterTree(tree, treeQuery, contentMatchPaths),
-    [contentMatchPaths, tree, treeQuery]
-  );
+  const filteredTree = useMemo(() => {
+    if (!treeQuery.trim()) return tree;
+    if (quickOpenMatches !== null) {
+      return buildTreeFromQuickOpenEntries(quickOpenMatches, contentMatchPaths);
+    }
+    return filterTree(tree, treeQuery, contentMatchPaths);
+  }, [contentMatchPaths, quickOpenMatches, tree, treeQuery]);
   const treeStats = useMemo(() => countTreeNodes(filteredTree), [filteredTree]);
   const uploadUnavailable = uploadBusy || confirmAction?.kind === "upload-overwrite" || confirmAction?.kind === "upload-retry";
   const uploadPercent = useMemo(() => {
@@ -1390,6 +1502,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {filteredTree.length > 0 ? (
           <FileTree
             nodes={filteredTree}
+            expandedDirs={expandedDirs}
+            loadingDirs={loadingDirs}
+            onToggleExpand={onToggleExpandDir}
+            onLoadMore={onLoadMoreDir}
             activeFilePath={activeFilePath}
             selectedPaths={selectedPathSet}
             multiSelectEnabled={multiSelectEnabled}

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import ts from "typescript";
@@ -53,11 +54,42 @@ export interface TypeScriptSemanticMetrics {
   lastLookupMs?: number;
 }
 
+const IS_LEGACY_WINDOWS = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
 const SCRIPT_EXTENSIONS = new Set([".cjs", ".cts", ".js", ".jsx", ".mjs", ".mts", ".ts", ".tsx"]);
-const MAX_SCRIPT_FILES = 20_000;
-const MAX_CACHED_PROGRAMS = 4;
+const MAX_SCRIPT_FILES = IS_LEGACY_WINDOWS ? 5_000 : 20_000;
+const MAX_CACHED_PROGRAMS = IS_LEGACY_WINDOWS ? 1 : 2;
+const PROGRAM_IDLE_TTL_MS = 3 * 60 * 1000;
 const programCache = new Map<string, SemanticProgram>();
 const semanticMetrics = new Map<string, Omit<TypeScriptSemanticMetrics, "workspace" | "status">>();
+
+function disposeProgram(program: SemanticProgram): void {
+  try { program.service.dispose(); } catch { /* ignore */ }
+  program.files.clear();
+}
+
+function pruneIdlePrograms(now = Date.now()): void {
+  for (const [root, program] of programCache.entries()) {
+    if (now - program.lastUsedAt > PROGRAM_IDLE_TTL_MS) {
+      programCache.delete(root);
+      disposeProgram(program);
+    }
+  }
+}
+
+export function evictTypeScriptLanguageService(workspaceDir?: string): void {
+  if (!workspaceDir) {
+    for (const program of programCache.values()) disposeProgram(program);
+    programCache.clear();
+    return;
+  }
+  let root: string;
+  try { root = fs.realpathSync.native(path.resolve(workspaceDir)); } catch { root = path.resolve(workspaceDir); }
+  const cached = programCache.get(root);
+  if (cached) {
+    programCache.delete(root);
+    disposeProgram(cached);
+  }
+}
 
 const compilerOptions: ts.CompilerOptions = {
   allowJs: true,
@@ -164,6 +196,7 @@ function createProgram(snapshot: { root: string; files: Map<string, ScriptFile>;
 }
 
 function getProgram(workspaceDir: string): SemanticProgram | null {
+  pruneIdlePrograms();
   const metadata = collectScriptMetadata(workspaceDir);
   if (!metadata) return null;
   const current = semanticMetrics.get(metadata.root) || {
@@ -176,6 +209,10 @@ function getProgram(workspaceDir: string): SemanticProgram | null {
     semanticMetrics.set(metadata.root, current);
     cached.lastUsedAt = Date.now();
     return cached;
+  }
+  if (cached) {
+    programCache.delete(metadata.root);
+    disposeProgram(cached);
   }
   current.cacheMisses += 1;
   const buildStarted = Date.now();
@@ -203,6 +240,7 @@ function getProgram(workspaceDir: string): SemanticProgram | null {
     const oldest = [...programCache.values()].sort((left, right) => left.lastUsedAt - right.lastUsedAt)[0];
     if (!oldest) break;
     programCache.delete(oldest.root);
+    disposeProgram(oldest);
   }
   return program;
 }

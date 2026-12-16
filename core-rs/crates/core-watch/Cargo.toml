@@ -1,0 +1,12 @@
+[package]
+name = "core-watch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-fs = { path = "../core-fs" }
+core-protocol = { path = "../core-protocol" }
+dunce.workspace = true
+notify.workspace = true
+tokio.workspace = true

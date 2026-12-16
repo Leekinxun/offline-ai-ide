@@ -154,3 +154,121 @@ export function buildWorkspaceFileTree(
 
   return rootEntries;
 }
+
+export interface LazyDirEntry {
+  name: string;
+  path: string;
+  type: "file" | "directory";
+  size?: number;
+  mtimeMs: number;
+  hasChildren?: boolean;
+}
+
+export interface LazyDirListing {
+  path: string;
+  entries: LazyDirEntry[];
+  totalCount: number;
+  truncated: boolean;
+  nextCursor?: number;
+}
+
+function dirHasVisibleChild(dirPath: string, includeHidden: boolean): boolean {
+  let dirents: fs.Dirent[];
+  try {
+    dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const dirent of dirents) {
+    const name = dirent.name;
+    if (!name || (!includeHidden && name.startsWith("."))) continue;
+    if (IGNORED_SYSTEM_DIR_NAMES.has(name.toLowerCase())) continue;
+    if (dirent.isSymbolicLink()) continue;
+    if (dirent.isDirectory() || dirent.isFile()) return true;
+  }
+  return false;
+}
+
+/** Single-level lazy directory listing (Node fallback when Rust core is disabled). */
+export function listWorkspaceDirectory(
+  rootDir: string,
+  relPath = "",
+  options: { cursor?: number; limit?: number; includeHidden?: boolean } = {},
+): LazyDirListing {
+  const normalizedRel = relPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const targetDir = normalizedRel ? path.join(rootDir, normalizedRel) : rootDir;
+  const includeHidden = Boolean(options.includeHidden);
+  const dirents = fs.readdirSync(targetDir, { withFileTypes: true });
+
+  const raw: Array<{
+    name: string;
+    lower: string;
+    path: string;
+    full: string;
+    type: "file" | "directory";
+    size?: number;
+    mtimeMs: number;
+  }> = [];
+
+  for (const dirent of dirents) {
+    const name = dirent.name;
+    if (!name || (!includeHidden && name.startsWith("."))) continue;
+    if (IGNORED_SYSTEM_DIR_NAMES.has(name.toLowerCase())) continue;
+    if (dirent.isSymbolicLink()) continue;
+
+    const full = path.join(targetDir, name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (stat.isSymbolicLink()) continue;
+    const type = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : null;
+    if (!type) continue;
+
+    raw.push({
+      name,
+      lower: name.toLowerCase(),
+      path: normalizedRel ? `${normalizedRel}/${name}` : name,
+      full,
+      type,
+      ...(type === "file" ? { size: stat.size } : {}),
+      mtimeMs: stat.mtimeMs,
+    });
+  }
+
+  raw.sort((a, b) => {
+    if (a.type !== b.type) return a.type === "directory" ? -1 : 1;
+    return a.lower.localeCompare(b.lower);
+  });
+
+  const totalCount = raw.length;
+  const limit = Math.max(1, Math.min(options.limit ?? 1_000, 5_000));
+  const start = Math.max(0, Math.min(options.cursor ?? 0, totalCount));
+  const end = Math.min(start + limit, totalCount);
+  const truncated = end < totalCount;
+
+  const entries: LazyDirEntry[] = raw.slice(start, end).map((item) => ({
+    name: item.name,
+    path: item.path,
+    type: item.type,
+    ...(item.size !== undefined ? { size: item.size } : {}),
+    mtimeMs: item.mtimeMs,
+    ...(item.type === "directory"
+      ? {
+          hasChildren: SHALLOW_DIR_NAMES.has(item.lower)
+            ? true
+            : dirHasVisibleChild(item.full, includeHidden),
+        }
+      : {}),
+  }));
+
+  return {
+    path: normalizedRel,
+    entries,
+    totalCount,
+    truncated,
+    ...(truncated ? { nextCursor: end } : {}),
+  };
+}

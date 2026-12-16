@@ -1,42 +1,20 @@
 /* ==========================================================================
-   FileTree.css - 文件树组件独立隔离样式
-   契约：纯色阶划分、沉浸式微卡片、无硬边框、精细微导光激活态
+   FileTree.css - 扁平虚拟滚动懒加载文件树（Win7 Chrome 108 兼容）
    ========================================================================== */
 
 .file-tree {
   position: relative;
   flex: 1;
   min-height: 0;
-  overflow-y: hidden;
-  overflow-x: hidden;
-  padding: 4px 6px 12px;
+  overflow: hidden;
+  padding: 4px 6px 8px;
   background: transparent;
   user-select: none;
 }
 
-/* 遵循全局微轨道滚动条契约 (图 1 标杆规范) */
-.file-tree::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-.file-tree::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.file-tree::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 3px;
-}
-
-.file-tree::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--text-tertiary) 50%, var(--border));
-}
-
-/* 拖拽放置指示 */
 .file-tree.drop-target {
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  background: rgba(40, 103, 214, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(40, 103, 214, 0.45);
   border-radius: 4px;
 }
 
@@ -51,34 +29,204 @@
   margin: 0 2px 6px;
   padding: 5px 8px;
   color: var(--accent);
-  border: 1px dashed color-mix(in srgb, var(--accent) 50%, transparent);
+  border: 1px dashed rgba(40, 103, 214, 0.5);
   border-radius: 4px;
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface-workbench));
+  background: var(--surface-workbench);
   font-size: 11px;
   font-weight: 500;
   pointer-events: none;
 }
 
-.crewforge-file-tree-shell {
-  height: 100%;
-  min-height: 0;
-}
-
-.crewforge-file-tree-shell > file-tree-container {
-  display: block;
+.crewforge-file-tree-shell.cf-virtual-tree {
+  position: relative;
   height: 100%;
   width: 100%;
   min-height: 0;
-  color-scheme: inherit;
-  --trees-bg-override: transparent;
-  --trees-fg-override: var(--text-primary);
-  --trees-fg-muted-override: var(--text-tertiary);
-  --trees-accent-override: var(--accent);
-  --trees-bg-muted-override: var(--bg-hover);
-  --trees-selected-bg-override: color-mix(in srgb, var(--accent) 14%, transparent);
-  --trees-selected-fg-override: var(--text-primary);
-  --trees-scrollbar-thumb-override: var(--border);
-  --trees-font-family-override: var(--font-sans);
-  --trees-font-size-override: 12px;
-  --trees-border-radius-override: 4px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  outline: none;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.cf-virtual-tree::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.cf-virtual-tree::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cf-virtual-tree::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+
+.cf-virtual-tree::-webkit-scrollbar-thumb:hover {
+  background: var(--text-tertiary);
+}
+
+.cf-virtual-tree-spacer {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+
+.cf-tree-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-right: 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  box-sizing: border-box;
+  white-space: nowrap;
+  overflow: hidden;
+  color: var(--text-primary);
+}
+
+.cf-tree-row:hover {
+  background: var(--bg-hover);
+}
+
+.cf-tree-row.is-focused {
+  box-shadow: inset 0 0 0 1px rgba(40, 103, 214, 0.45);
+}
+
+.cf-tree-row.is-selected {
+  background: rgba(40, 103, 214, 0.14);
+}
+
+.cf-tree-row.is-active {
+  background: rgba(40, 103, 214, 0.16);
+  box-shadow: inset 2px 0 var(--accent);
+}
+
+.cf-tree-row.is-drop-target {
+  background: rgba(40, 103, 214, 0.22);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.cf-tree-twistie {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-tertiary);
+}
+
+.cf-tree-kind-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cf-tree-icon-folder {
+  color: var(--accent);
+}
+
+.cf-tree-icon-code {
+  color: var(--text-secondary);
+}
+
+.cf-tree-icon-json {
+  color: #d99b26;
+}
+
+.cf-tree-icon-text,
+.cf-tree-icon-file {
+  color: var(--text-tertiary);
+}
+
+.cf-tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 28px;
+}
+
+.cf-tree-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.cf-tree-presence {
+  font-size: 10px;
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-tertiary);
+  padding-right: 2px;
+}
+
+.cf-tree-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0;
+  font-size: 12px;
+}
+
+.cf-tree-select-btn {
+  color: var(--accent);
+}
+
+.cf-virtual-tree[data-multi-select="true"] .cf-tree-select-btn,
+.cf-tree-row:hover .cf-tree-action-btn,
+.cf-tree-row.is-selected .cf-tree-select-btn,
+.cf-tree-row.is-active .cf-tree-download-btn,
+.cf-tree-row.is-focused .cf-tree-action-btn {
+  opacity: 1;
+}
+
+.cf-tree-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.cf-virtual-tree[data-read-only="true"] .cf-tree-select-btn {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.cf-tree-load-more {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.cf-tree-spin {
+  animation: cf-tree-rotate 0.9s linear infinite;
+}
+
+@keyframes cf-tree-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }

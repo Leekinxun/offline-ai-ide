@@ -28,16 +28,40 @@ import {
 import { config } from "../config.js";
 import { readGitStatusAsync, toRepositoryRelativePath } from "../files/gitStatus.js";
 import { CopyEntryError, copyWorkspaceEntry } from "../files/copyEntry.js";
-import { buildWorkspaceFileTree } from "../files/fileTree.js";
+import { buildWorkspaceFileTree, listWorkspaceDirectory } from "../files/fileTree.js";
 import { MoveEntryError, moveWorkspaceEntry } from "../files/moveEntry.js";
 import {
   searchWorkspace,
   WorkspaceSearchError,
 } from "../files/workspaceSearch.js";
+import { rustCoreClient, RustCoreError } from "../core/rustCoreClient.js";
 
 export const filesRouter = Router();
 
 const MAX_DIFF_SOURCE_BYTES = 2 * 1024 * 1024;
+const MAX_EDITOR_READ_BYTES = 10 * 1024 * 1024;
+const CHANGE_SCAN_MAX_NODES = 4_000;
+const CHANGE_SCAN_MAX_DEPTH = 6;
+const CHANGE_SCAN_IGNORED_DIRS = new Set([
+  "$recycle.bin",
+  "system volume information",
+  "config.msi",
+  "recovery",
+  "msocache",
+  "node_modules",
+  "__pycache__",
+  "venv",
+  ".venv",
+  "target",
+  "bower_components",
+  "pods",
+  ".gradle",
+  ".next",
+  ".nuxt",
+  ".cache",
+  ".pnpm-store",
+  ".yarn",
+]);
 const UPLOAD_WORKSPACE_CHANGED_DETAIL =
   "Workspace changed during upload. Return to the original workspace and select the folder again.";
 
@@ -429,6 +453,187 @@ function buildConflictSourcePayload(
   return { source: "external" };
 }
 
+function sendRustCoreError(res: any, error: RustCoreError): void {
+  res.status(error.status).json({
+    detail: error.message,
+    code: error.code,
+    ...(error.size !== undefined ? { size: error.size } : {}),
+    ...(error.maxBytes !== undefined ? { maxBytes: error.maxBytes } : {}),
+  });
+}
+
+function quickOpenNodeFallback(
+  workspaceDir: string,
+  query: string,
+  limit: number,
+  includeDirectories: boolean,
+): { entries: Array<{ path: string; name: string; type: "file" | "directory"; score: number }>; truncated: boolean } {
+  const tree = buildWorkspaceFileTree(workspaceDir, { maxNodes: 8_000, maxDepth: 12 });
+  const normalized = query.trim().toLowerCase();
+  const entries: Array<{ path: string; name: string; type: "file" | "directory"; score: number }> = [];
+  const visit = (nodes: FileNode[]) => {
+    for (const node of nodes) {
+      if (node.type === "file" || includeDirectories) {
+        const lowerName = node.name.toLowerCase();
+        const lowerPath = node.path.toLowerCase();
+        let score = 0;
+        if (!normalized) {
+          score = 1000 - (node.path.split("/").length - 1) * 10;
+        } else if (lowerName === normalized) {
+          score = 10_000;
+        } else if (lowerName.startsWith(normalized)) {
+          score = 8_000 - lowerName.length;
+        } else if (lowerName.includes(normalized)) {
+          score = 6_000 - lowerName.length;
+        } else if (lowerPath.includes(normalized)) {
+          score = 4_000 - lowerPath.length;
+        } else {
+          score = -1;
+        }
+        if (score >= 0) {
+          entries.push({ path: node.path, name: node.name, type: node.type, score });
+        }
+      }
+      if (node.children?.length) visit(node.children);
+    }
+  };
+  visit(tree);
+  entries.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  const truncated = entries.length > limit;
+  return { entries: entries.slice(0, limit), truncated };
+}
+
+// GET /core-status
+filesRouter.get("/core-status", async (_req, res) => {
+  try {
+    const health = await rustCoreClient.health();
+    return res.json({
+      mode: health ? "rust-sidecar" : "node-fallback",
+      ...(health ? { health } : {}),
+    });
+  } catch {
+    return res.json({ mode: "node-fallback" });
+  }
+});
+
+// GET /children?path=&cursor=&limit=  (VS Code style single-level lazy listing)
+filesRouter.get("/children", async (req, res) => {
+  const workspaceDir = getWorkspace(req);
+  const relPath = typeof req.query.path === "string" ? req.query.path : "";
+  const cursorRaw = Number(req.query.cursor ?? 0);
+  const cursor = Number.isFinite(cursorRaw) && cursorRaw > 0 ? Math.floor(cursorRaw) : 0;
+  const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
+  const limit = limitRaw !== undefined && Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : undefined;
+
+  try { fs.mkdirSync(workspaceDir, { recursive: true }); } catch { /* ignore */ }
+  if (!fs.existsSync(workspaceDir)) {
+    return res.json({ path: "", entries: [], totalCount: 0, truncated: false });
+  }
+
+  try {
+    const rustListing = await rustCoreClient.listDir({
+      workspaceDir,
+      path: relPath,
+      cursor,
+      limit,
+      includeHidden: false,
+    });
+    if (rustListing) {
+      return res.json(rustListing);
+    }
+  } catch (err) {
+    if (err instanceof RustCoreError) {
+      return sendRustCoreError(res, err);
+    }
+    // Fall through to Node single-level fallback on transport failure.
+  }
+
+  try {
+    if (relPath) safePathUtil(relPath, workspaceDir);
+    return res.json(listWorkspaceDirectory(workspaceDir, relPath, { cursor, limit, includeHidden: false }));
+  } catch (e: any) {
+    const status = e.message === "Path traversal denied" ? 403 : e.code === "ENOENT" ? 404 : 500;
+    return res.status(status).json({ detail: e.message });
+  }
+});
+
+// GET /quick-open?q=&limit=&includeDirectories=
+filesRouter.get("/quick-open", async (req, res) => {
+  const workspaceDir = getWorkspace(req);
+  const query = typeof req.query.q === "string" ? req.query.q.slice(0, 300) : "";
+  const limitRaw = Number(req.query.limit ?? 50);
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
+  const includeDirectories = req.query.includeDirectories === "true" || req.query.includeDirectories === "1";
+
+  if (!fs.existsSync(workspaceDir)) {
+    return res.json({ entries: [], truncated: false });
+  }
+
+  try {
+    const rustResult = await rustCoreClient.quickOpen({
+      workspaceDir,
+      query,
+      limit,
+      includeDirectories,
+    });
+    if (rustResult) {
+      return res.json(rustResult);
+    }
+  } catch (err) {
+    if (err instanceof RustCoreError) {
+      return sendRustCoreError(res, err);
+    }
+  }
+
+  try {
+    return res.json(quickOpenNodeFallback(workspaceDir, query, limit, includeDirectories));
+  } catch (e: any) {
+    return res.status(500).json({ detail: e.message });
+  }
+});
+
+// POST /stat-batch  { paths: string[] }
+filesRouter.post("/stat-batch", async (req, res) => {
+  const workspaceDir = getWorkspace(req);
+  const rawPaths = Array.isArray(req.body?.paths)
+    ? req.body.paths.filter((item: unknown): item is string => typeof item === "string").slice(0, 500)
+    : [];
+
+  if (rawPaths.length === 0 || !fs.existsSync(workspaceDir)) {
+    return res.json({ entries: [] });
+  }
+
+  try {
+    const rustStats = await rustCoreClient.statBatch(workspaceDir, rawPaths);
+    if (rustStats) {
+      return res.json(rustStats);
+    }
+  } catch (err) {
+    if (err instanceof RustCoreError) {
+      return sendRustCoreError(res, err);
+    }
+  }
+
+  const entries = rawPaths.map((relPath: string) => {
+    try {
+      const full = safePathUtil(relPath, workspaceDir);
+      const stat = fs.lstatSync(full);
+      if (stat.isSymbolicLink()) return { path: relPath, exists: false };
+      const type = stat.isDirectory() ? "directory" : stat.isFile() ? "file" : undefined;
+      return {
+        path: relPath,
+        exists: Boolean(type),
+        ...(type ? { type } : {}),
+        ...(type === "file" ? { size: stat.size } : {}),
+        mtimeMs: stat.mtimeMs,
+      };
+    } catch {
+      return { path: relPath, exists: false };
+    }
+  });
+  return res.json({ entries });
+});
+
 // GET /tree
 filesRouter.get("/tree", (req, res) => {
   const workspaceDir = getWorkspace(req);
@@ -565,13 +770,15 @@ filesRouter.get("/search", async (req, res) => {
   }
 });
 
-// GET /changes?since=timestamp
-filesRouter.get("/changes", (req, res) => {
+// GET /changes?since=timestamp&sinceSeq=seq
+filesRouter.get("/changes", async (req, res) => {
   const workspaceDir = getWorkspace(req);
   const since = getTimestamp(req.query.since);
+  const sinceSeqRaw = req.query.sinceSeq !== undefined ? Number(req.query.sinceSeq) : undefined;
+  const hasSinceSeq = sinceSeqRaw !== undefined && Number.isFinite(sinceSeqRaw) && sinceSeqRaw >= 0;
 
-  if (since === null) {
-    return res.status(400).json({ detail: "since required" });
+  if (since === null && !hasSinceSeq) {
+    return res.status(400).json({ detail: "since or sinceSeq required" });
   }
 
   try {
@@ -581,79 +788,203 @@ filesRouter.get("/changes", (req, res) => {
   }
 
   if (!fs.existsSync(workspaceDir)) {
-    return res.json({ changed: false, latestMtime: since });
+    return res.json({ changed: false, latestMtime: since ?? Date.now(), latestSeq: hasSinceSeq ? sinceSeqRaw : 0 });
   }
 
-  let latestMtime = 0;
-  let changed = false;
-
-  const visit = (fullPath: string) => {
-    if (changed) {
-      return;
-    }
-
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(fullPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) {
-        continue;
+  // Prefer Rust native OS watcher (O(1) ring buffer read, zero disk walk).
+  try {
+    if (hasSinceSeq) {
+      const poll = await rustCoreClient.watchPoll(workspaceDir, Math.floor(sinceSeqRaw!));
+      if (poll) {
+        const latestEventMtime = poll.events.reduce((max, ev) => Math.max(max, ev.mtimeMs || 0), 0);
+        return res.json({
+          changed: poll.changed,
+          latestMtime: Math.max(since ?? 0, latestEventMtime || Date.now()),
+          latestSeq: poll.latestSeq,
+          overflow: poll.overflow,
+          dirtyDirs: poll.dirtyDirs,
+          changedFiles: poll.changedFiles,
+          watcherActive: true,
+        });
       }
-
-      const absolutePath = path.join(fullPath, entry.name);
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(absolutePath);
-      } catch {
-        continue;
-      }
-
-      latestMtime = Math.max(latestMtime, stat.mtimeMs);
-      if (stat.mtimeMs > since) {
-        changed = true;
-        return;
-      }
-
-      if (entry.isDirectory()) {
-        visit(absolutePath);
-        if (changed) {
-          return;
+    } else if (rustCoreClient.isAvailable()) {
+      // Legacy caller passed only `since`: subscribe watcher and report current cursor
+      // without performing a recursive disk walk.
+      const sub = await rustCoreClient.watchSubscribe(workspaceDir);
+      if (sub) {
+        const poll = await rustCoreClient.watchPoll(workspaceDir, 0);
+        if (poll) {
+          const relevant = poll.events.filter((ev) => ev.mtimeMs > (since ?? 0));
+          const latestEventMtime = relevant.reduce((max, ev) => Math.max(max, ev.mtimeMs || 0), since ?? 0);
+          return res.json({
+            changed: relevant.length > 0,
+            latestMtime: Math.max(since ?? 0, latestEventMtime),
+            latestSeq: poll.latestSeq,
+            overflow: poll.overflow,
+            dirtyDirs: [...new Set(relevant.map((ev) => ev.parentDir))],
+            changedFiles: [...new Set(relevant.map((ev) => ev.path).filter(Boolean))],
+            watcherActive: sub.active,
+          });
         }
       }
     }
+  } catch {
+    // Fall through to bounded Node fallback on sidecar transport error.
+  }
+
+  const effectiveSince = since ?? 0;
+  let latestMtime = 0;
+  let changed = false;
+  let visitedCount = 0;
+  const visitedDirs = new Set<string>();
+
+  const canonicalKey = (dirPath: string): string | null => {
+    try {
+      const real = fs.realpathSync.native(dirPath);
+      return process.platform === "win32" ? real.toLowerCase() : real;
+    } catch {
+      return null;
+    }
   };
 
-  const rootStat = fs.statSync(workspaceDir);
-  latestMtime = Math.max(latestMtime, rootStat.mtimeMs);
-  changed = rootStat.mtimeMs > since;
+  try {
+    const rootStat = fs.lstatSync(workspaceDir);
+    latestMtime = Math.max(latestMtime, rootStat.mtimeMs);
+    changed = rootStat.mtimeMs > effectiveSince;
+  } catch {
+    return res.json({ changed: false, latestMtime: effectiveSince });
+  }
 
-  if (!changed) {
-    visit(workspaceDir);
+  const rootKey = canonicalKey(workspaceDir);
+  if (rootKey) visitedDirs.add(rootKey);
+
+  // Bounded BFS without following symlinks/junctions or descending into huge
+  // dependency folders (fallback when Rust native watcher is inactive).
+  const queue: Array<{ dirPath: string; depth: number }> = changed ? [] : [{ dirPath: workspaceDir, depth: 0 }];
+  for (let head = 0; head < queue.length && !changed && visitedCount < CHANGE_SCAN_MAX_NODES; head += 1) {
+    const { dirPath, depth } = queue[head];
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (changed || visitedCount >= CHANGE_SCAN_MAX_NODES) break;
+      const name = entry.name;
+      if (!name || name.startsWith(".")) continue;
+      const lower = name.toLowerCase();
+      if (CHANGE_SCAN_IGNORED_DIRS.has(lower)) continue;
+      if (entry.isSymbolicLink()) continue;
+
+      visitedCount += 1;
+      const absolutePath = path.join(dirPath, name);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(absolutePath);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+
+      latestMtime = Math.max(latestMtime, stat.mtimeMs);
+      if (stat.mtimeMs > effectiveSince) {
+        changed = true;
+        break;
+      }
+
+      if (stat.isDirectory() && depth < CHANGE_SCAN_MAX_DEPTH) {
+        const key = canonicalKey(absolutePath);
+        if (key && !visitedDirs.has(key)) {
+          visitedDirs.add(key);
+          queue.push({ dirPath: absolutePath, depth: depth + 1 });
+        }
+      }
+    }
   }
 
   return res.json({
     changed,
-    latestMtime: Math.max(latestMtime, since),
+    latestMtime: Math.max(latestMtime, effectiveSince),
+    watcherActive: false,
   });
 });
 
 // GET /read?path=xxx
-filesRouter.get("/read", (req, res) => {
+filesRouter.get("/read", async (req, res) => {
   const relPath = req.query.path as string;
   if (!relPath) return res.status(400).json({ detail: "path required" });
+  const workspaceDir = getWorkspace(req);
+
   try {
-    const full = safePathUtil(relPath, getWorkspace(req));
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+    const rustRead = await rustCoreClient.readFile({
+      workspaceDir,
+      path: relPath,
+      maxBytes: MAX_EDITOR_READ_BYTES,
+    });
+    if (rustRead) {
+      const sourceInfo = lookupKnownFileMutation(workspaceDir, relPath, {
+        version: rustRead.version,
+        mtimeMs: rustRead.updatedAt,
+      });
+      return res.json({
+        path: relPath,
+        content: rustRead.content,
+        version: rustRead.version,
+        updatedAt: rustRead.updatedAt,
+        ...(sourceInfo
+          ? {
+              source:
+                sourceInfo.source === "assistant_tool"
+                  ? "assistant_tool"
+                  : sourceInfo.source,
+              ...(sourceInfo.actor ? { actor: sourceInfo.actor } : {}),
+            }
+          : {}),
+      });
+    }
+  } catch (err) {
+    if (err instanceof RustCoreError) {
+      return sendRustCoreError(res, err);
+    }
+    // Fall through to Node fallback on transport failure.
+  }
+
+  try {
+    const full = safePathUtil(relPath, workspaceDir);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(full);
+    } catch {
       return res.status(404).json({ detail: "File not found" });
     }
-    const stat = fs.statSync(full);
-    const content = fs.readFileSync(full, "utf-8");
+    if (stat.isSymbolicLink()) {
+      return res.status(403).json({ detail: "Symbolic links cannot be opened in editor", code: "SYMLINK_DENIED" });
+    }
+    if (!stat.isFile()) {
+      return res.status(404).json({ detail: "File not found" });
+    }
+    if (stat.size > MAX_EDITOR_READ_BYTES) {
+      return res.status(413).json({
+        detail: `File is too large to open in editor (${(stat.size / (1024 * 1024)).toFixed(1)} MB > ${MAX_EDITOR_READ_BYTES / (1024 * 1024)} MB)`,
+        code: "FILE_TOO_LARGE",
+        size: stat.size,
+        maxBytes: MAX_EDITOR_READ_BYTES,
+      });
+    }
+    const bytes = fs.readFileSync(full);
+    const probeLen = Math.min(bytes.byteLength, 8192);
+    if (bytes.subarray(0, probeLen).includes(0)) {
+      return res.status(415).json({
+        detail: "Binary file cannot be opened as text",
+        code: "BINARY_FILE",
+        size: stat.size,
+      });
+    }
+    const content = bytes.toString("utf-8");
     const version = buildFileVersion(content);
-    const sourceInfo = lookupKnownFileMutation(getWorkspace(req), relPath, {
+    const sourceInfo = lookupKnownFileMutation(workspaceDir, relPath, {
       version,
       mtimeMs: stat.mtimeMs,
     });
@@ -783,12 +1114,13 @@ filesRouter.get("/download", (req, res) => {
 });
 
 // POST /write  { path, content }
-filesRouter.post("/write", (req, res) => {
+filesRouter.post("/write", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const { path: relPath, content, force, expectedVersion } = req.body;
   if (!relPath) return res.status(400).json({ detail: "path required" });
   try {
     const session = (req as any).userSession as UserSession;
+    const workspaceDir = getWorkspace(req);
     const team = resolveActiveTeam(session);
     if (team) {
       const existingClaim = team.claims.find((claim) => claim.path === relPath);
@@ -800,45 +1132,88 @@ filesRouter.post("/write", (req, res) => {
         });
       }
     }
-    const full = safePathUtil(relPath, getWorkspace(req));
-    const existedBeforeWrite = fs.existsSync(full);
-    const currentContent =
-      existedBeforeWrite && fs.statSync(full).isFile()
-        ? fs.readFileSync(full, "utf-8")
-        : "";
-    const currentVersion = buildFileVersion(currentContent);
-    if (
-      existedBeforeWrite &&
-      !force &&
-      (typeof expectedVersion !== "string" || !expectedVersion || currentVersion !== expectedVersion)
-    ) {
-      const conflictSource = buildConflictSourcePayload(req, relPath, {
-        version: currentVersion,
-        updatedAt: fs.statSync(full).mtimeMs,
+
+    let writeResult: { version: string; updatedAt: number } | null = null;
+    try {
+      const rustWrite = await rustCoreClient.writeFile({
+        workspaceDir,
+        path: relPath,
+        content: typeof content === "string" ? content : String(content ?? ""),
+        expectedVersion: typeof expectedVersion === "string" ? expectedVersion : undefined,
+        force: Boolean(force),
+        createParents: true,
+        rejectHardlink: false,
       });
-      return res.status(409).json({
-        detail: "File changed since last load",
-        code: "FILE_VERSION_CONFLICT",
-        current: {
-          content: currentContent,
+      if (rustWrite) {
+        writeResult = { version: rustWrite.version, updatedAt: rustWrite.updatedAt };
+      }
+    } catch (err) {
+      if (err instanceof RustCoreError) {
+        if (err.code === "VERSION_CONFLICT" && err.current) {
+          const conflictSource = buildConflictSourcePayload(req, relPath, {
+            version: err.current.version,
+            updatedAt: err.current.updatedAt,
+          });
+          return res.status(409).json({
+            detail: "File changed since last load",
+            code: "FILE_VERSION_CONFLICT",
+            current: {
+              content: err.current.content,
+              version: err.current.version,
+              updatedAt: err.current.updatedAt,
+              source: conflictSource.source,
+              ...(conflictSource.actor ? { actor: conflictSource.actor } : {}),
+            },
+          });
+        }
+        return sendRustCoreError(res, err);
+      }
+      // Fall through to Node fallback on transport failure.
+    }
+
+    if (!writeResult) {
+      const full = safePathUtil(relPath, workspaceDir);
+      const existedBeforeWrite = fs.existsSync(full);
+      const currentContent =
+        existedBeforeWrite && fs.statSync(full).isFile()
+          ? fs.readFileSync(full, "utf-8")
+          : "";
+      const currentVersion = buildFileVersion(currentContent);
+      if (
+        existedBeforeWrite &&
+        !force &&
+        (typeof expectedVersion !== "string" || !expectedVersion || currentVersion !== expectedVersion)
+      ) {
+        const conflictSource = buildConflictSourcePayload(req, relPath, {
           version: currentVersion,
           updatedAt: fs.statSync(full).mtimeMs,
-          source: conflictSource.source,
-          ...(conflictSource.actor ? { actor: conflictSource.actor } : {}),
-        },
-      });
+        });
+        return res.status(409).json({
+          detail: "File changed since last load",
+          code: "FILE_VERSION_CONFLICT",
+          current: {
+            content: currentContent,
+            version: currentVersion,
+            updatedAt: fs.statSync(full).mtimeMs,
+            source: conflictSource.source,
+            ...(conflictSource.actor ? { actor: conflictSource.actor } : {}),
+          },
+        });
+      }
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, "utf-8");
+      const nextVersion = buildFileVersion(content);
+      const stat = fs.statSync(full);
+      writeResult = { version: nextVersion, updatedAt: stat.mtimeMs };
     }
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, content, "utf-8");
-    const nextVersion = buildFileVersion(content);
-    const stat = fs.statSync(full);
+
     recordKnownFileMutation({
-      workspaceDir: getWorkspace(req),
+      workspaceDir,
       path: relPath,
       source: "user",
       actor: session.username,
-      mtimeMs: stat.mtimeMs,
-      version: nextVersion,
+      mtimeMs: writeResult.updatedAt,
+      version: writeResult.version,
     });
     maybeRecordTeamActivity(req, {
       type: "file_saved",
@@ -853,8 +1228,8 @@ filesRouter.post("/write", (req, res) => {
     });
     res.json({
       status: "ok",
-      version: nextVersion,
-      updatedAt: stat.mtimeMs,
+      version: writeResult.version,
+      updatedAt: writeResult.updatedAt,
     });
   } catch (e: any) {
     res.status(500).json({ detail: e.message });
@@ -862,22 +1237,32 @@ filesRouter.post("/write", (req, res) => {
 });
 
 // POST /create  { path, is_directory }
-filesRouter.post("/create", (req, res) => {
+filesRouter.post("/create", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const { path: relPath, is_directory } = req.body;
   if (!relPath) return res.status(400).json({ detail: "path required" });
+  const workspaceDir = getWorkspace(req);
   try {
-    const full = safePathUtil(relPath, getWorkspace(req));
-    if (fs.existsSync(full)) {
-      return res.status(409).json({ detail: "Already exists" });
+    let handledByRust = false;
+    try {
+      const created = await rustCoreClient.createEntry(workspaceDir, relPath, Boolean(is_directory));
+      if (created) handledByRust = true;
+    } catch (err) {
+      if (err instanceof RustCoreError) return sendRustCoreError(res, err);
     }
-    if (is_directory) {
-      fs.mkdirSync(full, { recursive: true });
-    } else {
-      fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, "", "utf-8");
+    if (!handledByRust) {
+      const full = safePathUtil(relPath, workspaceDir);
+      if (fs.existsSync(full)) {
+        return res.status(409).json({ detail: "Already exists" });
+      }
+      if (is_directory) {
+        fs.mkdirSync(full, { recursive: true });
+      } else {
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, "", "utf-8");
+      }
     }
-    notifyWorkspaceMutation({ workspaceDir: getWorkspace(req), path: relPath, operation: "create", ...(is_directory ? { scope: "prefix" as const } : {}) });
+    notifyWorkspaceMutation({ workspaceDir, path: relPath, operation: "create", ...(is_directory ? { scope: "prefix" as const } : {}) });
     maybeRecordTeamActivity(req, {
       type: "entry_created",
       payload: {
@@ -892,15 +1277,31 @@ filesRouter.post("/create", (req, res) => {
 });
 
 // POST /copy  { source_path, target_directory }
-filesRouter.post("/copy", (req, res) => {
+filesRouter.post("/copy", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const sourcePath = typeof req.body?.source_path === "string" ? req.body.source_path : "";
   const targetDirectory =
     typeof req.body?.target_directory === "string" ? req.body.target_directory : "";
+  const workspaceDir = getWorkspace(req);
 
   try {
-    const result = copyWorkspaceEntry(getWorkspace(req), sourcePath, targetDirectory);
-    notifyWorkspaceMutation({ workspaceDir: getWorkspace(req), path: result.path, operation: "create", ...(result.type === "directory" ? { scope: "prefix" as const } : {}) });
+    let result: { sourcePath: string; path: string; type: "file" | "directory" } | null = null;
+    try {
+      const rustCopied = await rustCoreClient.copyEntry(workspaceDir, sourcePath, targetDirectory);
+      if (rustCopied) {
+        result = {
+          sourcePath: rustCopied.sourcePath || sourcePath,
+          path: rustCopied.path,
+          type: rustCopied.type,
+        };
+      }
+    } catch (err) {
+      if (err instanceof RustCoreError) return sendRustCoreError(res, err);
+    }
+    if (!result) {
+      result = copyWorkspaceEntry(workspaceDir, sourcePath, targetDirectory);
+    }
+    notifyWorkspaceMutation({ workspaceDir, path: result.path, operation: "create", ...(result.type === "directory" ? { scope: "prefix" as const } : {}) });
     maybeRecordTeamActivity(req, {
       type: "entry_copied",
       payload: {
@@ -922,15 +1323,31 @@ filesRouter.post("/copy", (req, res) => {
 });
 
 // POST /move  { source_path, target_directory }
-filesRouter.post("/move", (req, res) => {
+filesRouter.post("/move", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const sourcePath = typeof req.body?.source_path === "string" ? req.body.source_path : "";
   const targetDirectory =
     typeof req.body?.target_directory === "string" ? req.body.target_directory : "";
+  const workspaceDir = getWorkspace(req);
 
   try {
-    const result = moveWorkspaceEntry(getWorkspace(req), sourcePath, targetDirectory);
-    if (result.sourcePath !== result.path) notifyWorkspaceMutation({ workspaceDir: getWorkspace(req), path: result.path, previousPath: result.sourcePath, operation: "rename", ...(result.type === "directory" ? { scope: "prefix" as const } : {}) });
+    let result: { sourcePath: string; path: string; type: "file" | "directory" } | null = null;
+    try {
+      const rustMoved = await rustCoreClient.moveEntry(workspaceDir, sourcePath, targetDirectory);
+      if (rustMoved) {
+        result = {
+          sourcePath: rustMoved.sourcePath || sourcePath,
+          path: rustMoved.path,
+          type: rustMoved.type,
+        };
+      }
+    } catch (err) {
+      if (err instanceof RustCoreError) return sendRustCoreError(res, err);
+    }
+    if (!result) {
+      result = moveWorkspaceEntry(workspaceDir, sourcePath, targetDirectory);
+    }
+    if (result.sourcePath !== result.path) notifyWorkspaceMutation({ workspaceDir, path: result.path, previousPath: result.sourcePath, operation: "rename", ...(result.type === "directory" ? { scope: "prefix" as const } : {}) });
     maybeRecordTeamActivity(req, {
       type: "entry_renamed",
       payload: {
@@ -1094,18 +1511,30 @@ filesRouter.post("/upload", (req, res, next) => {
 });
 
 // DELETE /delete?path=xxx
-filesRouter.delete("/delete", (req, res) => {
+filesRouter.delete("/delete", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const relPath = req.query.path as string;
   if (!relPath) return res.status(400).json({ detail: "path required" });
+  const workspaceDir = getWorkspace(req);
   try {
-    const full = safePathUtil(relPath, getWorkspace(req));
-    if (!fs.existsSync(full)) {
-      return res.status(404).json({ detail: "Not found" });
+    let scope: "prefix" | "file" | null = null;
+    try {
+      const rustDeleted = await rustCoreClient.deleteEntry(workspaceDir, relPath);
+      if (rustDeleted) {
+        scope = rustDeleted.type === "directory" ? "prefix" : "file";
+      }
+    } catch (err) {
+      if (err instanceof RustCoreError) return sendRustCoreError(res, err);
     }
-    const scope = fs.lstatSync(full).isDirectory() ? "prefix" as const : "file" as const;
-    fs.rmSync(full, { recursive: true, force: true });
-    notifyWorkspaceMutation({ workspaceDir: getWorkspace(req), path: relPath, operation: "delete", ...(scope === "prefix" ? { scope } : {}) });
+    if (!scope) {
+      const full = safePathUtil(relPath, workspaceDir);
+      if (!fs.existsSync(full)) {
+        return res.status(404).json({ detail: "Not found" });
+      }
+      scope = fs.lstatSync(full).isDirectory() ? "prefix" : "file";
+      fs.rmSync(full, { recursive: true, force: true });
+    }
+    notifyWorkspaceMutation({ workspaceDir, path: relPath, operation: "delete", ...(scope === "prefix" ? { scope } : {}) });
     maybeRecordTeamActivity(req, {
       type: "entry_deleted",
       payload: {
@@ -1119,23 +1548,34 @@ filesRouter.delete("/delete", (req, res) => {
 });
 
 // POST /rename  { old_path, new_path }
-filesRouter.post("/rename", (req, res) => {
+filesRouter.post("/rename", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const { old_path, new_path } = req.body;
   if (!old_path || !new_path) return res.status(400).json({ detail: "paths required" });
   try {
     const wsDir = getWorkspace(req);
-    const oldFull = safePathUtil(old_path, wsDir);
-    const newFull = safePathUtil(new_path, wsDir);
-    if (!fs.existsSync(oldFull)) {
-      return res.status(404).json({ detail: "Source not found" });
+    let scope: "prefix" | "file" | null = null;
+    try {
+      const rustRenamed = await rustCoreClient.renameEntry(wsDir, old_path, new_path);
+      if (rustRenamed) {
+        scope = rustRenamed.type === "directory" ? "prefix" : "file";
+      }
+    } catch (err) {
+      if (err instanceof RustCoreError) return sendRustCoreError(res, err);
     }
-    if (fs.existsSync(newFull)) {
-      return res.status(409).json({ detail: "Target already exists" });
+    if (!scope) {
+      const oldFull = safePathUtil(old_path, wsDir);
+      const newFull = safePathUtil(new_path, wsDir);
+      if (!fs.existsSync(oldFull)) {
+        return res.status(404).json({ detail: "Source not found" });
+      }
+      if (fs.existsSync(newFull)) {
+        return res.status(409).json({ detail: "Target already exists" });
+      }
+      scope = fs.lstatSync(oldFull).isDirectory() ? "prefix" : "file";
+      fs.mkdirSync(path.dirname(newFull), { recursive: true });
+      fs.renameSync(oldFull, newFull);
     }
-    const scope = fs.lstatSync(oldFull).isDirectory() ? "prefix" as const : "file" as const;
-    fs.mkdirSync(path.dirname(newFull), { recursive: true });
-    fs.renameSync(oldFull, newFull);
     notifyWorkspaceMutation({ workspaceDir: wsDir, path: new_path, previousPath: old_path, operation: "rename", ...(scope === "prefix" ? { scope } : {}) });
     maybeRecordTeamActivity(req, {
       type: "entry_renamed",

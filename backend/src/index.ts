@@ -32,6 +32,7 @@ import { migrationsRouter } from "./routes/migrations.js";
 import { authMiddleware } from "./auth/middleware.js";
 import { getWsSession } from "./auth/middleware.js";
 import { handleChatWs } from "./ws/chat.js";
+import { handleFilesWs, shutdownFileWatchStreams } from "./ws/files.js";
 import { handleTerminalWs, closeTerminalClient, stopTerminalSessionsForToken, stopTerminalSessionsForWorkspaceChange, recheckTerminalSessions, shutdownTerminalSessions } from "./ws/terminal.js";
 import { subscribeTeamAccessChanges } from "./team/teamManager.js";
 import { handleTeamWs } from "./ws/team.js";
@@ -41,6 +42,10 @@ import { stopRunsForSession } from "./chat/runCoordinator.js";
 import { sessionManager, type UserSession } from "./auth/sessionManager.js";
 import { canWriteActiveWorkspace, getTeamManager, resolveActiveTeam, teamWorkspaceContains } from "./team/sessionBridge.js";
 import { reloadExternalPlugins } from "./plugins/registry.js";
+import { evictRepositoryIndexCache } from "./indexing/repositoryIndex.js";
+import { evictTypeScriptLanguageService } from "./utils/typescriptLanguageService.js";
+import { subscribeWorkspaceMutations } from "./files/mutationRegistry.js";
+import { rustCoreClient } from "./core/rustCoreClient.js";
 
 import { initializeDesktopBootstrapCredential } from "./auth/desktopBootstrapCredential.js";
 
@@ -156,7 +161,26 @@ sessionManager.onSessionRevoked((token) => {
   desktopSockets.delete(token);
 });
 
-sessionManager.onWorkspaceChanged((token, previousWorkspace) => stopTerminalSessionsForWorkspaceChange(token, previousWorkspace));
+sessionManager.onWorkspaceChanged((token, previousWorkspace) => {
+  stopTerminalSessionsForWorkspaceChange(token, previousWorkspace);
+  evictRepositoryIndexCache(previousWorkspace);
+  evictTypeScriptLanguageService(previousWorkspace);
+  void rustCoreClient.watchUnsubscribe(previousWorkspace).catch(() => undefined);
+});
+subscribeWorkspaceMutations((event) => {
+  if (!rustCoreClient.isAvailable()) return;
+  const kind = event.operation === "create"
+    ? "create"
+    : event.operation === "delete"
+      ? "delete"
+      : event.operation === "rename"
+        ? "rename"
+        : "modify";
+  void rustCoreClient.watchNotify(event.workspaceDir, event.path, kind).catch(() => undefined);
+  if (event.previousPath) {
+    void rustCoreClient.watchNotify(event.workspaceDir, event.previousPath, "rename").catch(() => undefined);
+  }
+});
 subscribeTeamAccessChanges(() => recheckTerminalSessions());
 
 server.on("connection", (socket) => {
@@ -257,6 +281,8 @@ wss.on("connection", (ws: WebSocket, req: any, session: UserSession) => {
   try {
     if (url.startsWith("/ws/chat")) {
       handleChatWs(ws, session);
+    } else if (url.startsWith("/ws/files")) {
+      handleFilesWs(ws, session);
     } else if (url.startsWith("/ws/terminal")) {
       handleTerminalWs(ws, session, { framed: new URL(req.url || "", "http://localhost").searchParams.get("protocol") === "2" });
     } else if (url.startsWith("/ws/team")) {
@@ -295,6 +321,8 @@ const shutdown = () => {
   shutdownTerminalSessions();
   shutdownPreviews();
   shutdownProcessSessions();
+  shutdownFileWatchStreams();
+  void rustCoreClient.shutdown().catch(() => undefined);
   wss.clients.forEach((client) => client.terminate());
   server.close(() => process.exit(0));
   connections.forEach((socket) => socket.destroy());

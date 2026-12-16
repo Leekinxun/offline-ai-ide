@@ -4,7 +4,7 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { checkHealth, isBreakpointExitCode, launchBackend, mergeBundledToolPath, tokenHeader } = require("./backend.cjs");
+const { checkHealth, isBreakpointExitCode, isLegacyWindowsRelease, launchBackend, mergeBundledToolPath, tokenHeader } = require("./backend.cjs");
 
 test("tokenHeader matches CrownForge bootstrap header contract", () => {
   assert.equal(tokenHeader, "X-CrownForge-Desktop-Bootstrap");
@@ -93,4 +93,11 @@ test("isBreakpointExitCode recognizes Windows 0x80000003 signed and unsigned for
   assert.equal(isBreakpointExitCode(-2147483645), true);
   assert.equal(isBreakpointExitCode(0x80000003), true);
   assert.equal(isBreakpointExitCode(1), false);
+});
+
+test("isLegacyWindowsRelease identifies Windows 7/8/8.1 kernels only", () => {
+  assert.equal(isLegacyWindowsRelease("win32", "6.1.7601"), true);
+  assert.equal(isLegacyWindowsRelease("win32", "6.3.9600"), true);
+  assert.equal(isLegacyWindowsRelease("win32", "10.0.19045"), false);
+  assert.equal(isLegacyWindowsRelease("darwin", "6.1.7601"), false);
 });

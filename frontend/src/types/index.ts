@@ -3,6 +3,13 @@ export interface FileNode {
   path: string;
   type: "file" | "directory";
   children?: FileNode[];
+  hasChildren?: boolean;
+  loaded?: boolean;
+  truncated?: boolean;
+  nextCursor?: number;
+  totalCount?: number;
+  size?: number;
+  mtimeMs?: number;
 }
 
 export interface OpenFile {

@@ -582,10 +582,17 @@ function AuthenticatedApp({
 
   const {
     fileTree,
+    expandedDirs,
+    loadingDirs,
     treeRefreshNonce,
     setTreeRefreshNonce,
     lastWorkspaceMtimeRef,
+    lastWatchSeqRef,
     loadTree,
+    loadDirectoryChildren,
+    toggleDirectoryExpanded,
+    refreshDirtyDirectories,
+    syncOpenFilesExistence,
     beginPreserveOpenPath,
     handleCreateEntry,
     handleCopyEntry,
@@ -951,157 +958,289 @@ function AuthenticatedApp({
     [t]
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | null = null;
+  const activeFilePathRef = useRef(activeFilePath);
+  activeFilePathRef.current = activeFilePath;
+  const openFilesRef = useRef(openFiles);
+  openFilesRef.current = openFiles;
 
-    const pollWorkspaceChanges = async () => {
-      try {
-        const result = await fs.fetchChanges(lastWorkspaceMtimeRef.current);
-        if (cancelled) {
-          return;
-        }
+  const applyWorkspaceChangePayload = useCallback(
+    async (
+      result: {
+        changed: boolean;
+        latestMtime: number;
+        latestSeq?: number;
+        overflow?: boolean;
+        dirtyDirs?: string[];
+        changedFiles?: string[];
+        watcherActive?: boolean;
+      },
+      isCancelled: () => boolean
+    ) => {
+      if (typeof result.latestSeq === "number") {
+        lastWatchSeqRef.current = result.latestSeq;
+      }
+      if (!result.changed) {
+        lastWorkspaceMtimeRef.current = Math.max(
+          lastWorkspaceMtimeRef.current,
+          result.latestMtime
+        );
+        return;
+      }
 
-        if (result.changed) {
-          lastWorkspaceMtimeRef.current = result.latestMtime;
-          const currentActivePath = activeFilePath;
-          const currentOpenFiles = openFiles;
-          await loadTree();
+      lastWorkspaceMtimeRef.current = Math.max(
+        lastWorkspaceMtimeRef.current,
+        result.latestMtime
+      );
+      const currentActivePath = activeFilePathRef.current;
+      const currentOpenFiles = openFilesRef.current;
+      const changedSet =
+        result.watcherActive && !result.overflow && Array.isArray(result.changedFiles)
+          ? new Set(result.changedFiles)
+          : null;
 
-          if (currentActivePath) {
-            try {
-              const next = await fs.readFileWithMeta(currentActivePath);
-              if (cancelled) {
-                return;
-              }
-              setOpenFiles((prev) =>
-                prev.map((file) =>
-                  file.path === currentActivePath && !file.modified
-                    ? {
-                        ...file,
-                        content: next.content,
-                        version: next.version,
-                        updatedAt: next.updatedAt,
-                        ...buildClearedRemoteState(),
+      if (result.watcherActive && Array.isArray(result.dirtyDirs)) {
+        await refreshDirtyDirectories(result.dirtyDirs, Boolean(result.overflow));
+        await syncOpenFilesExistence(
+          changedSet ? Array.from(changedSet) : undefined
+        );
+      } else {
+        await loadTree();
+      }
+      if (isCancelled()) return;
+
+      const shouldReloadPath = (filePath: string) =>
+        !changedSet || changedSet.has(filePath);
+
+      if (currentActivePath && shouldReloadPath(currentActivePath)) {
+        try {
+          const next = await fs.readFileWithMeta(currentActivePath);
+          if (isCancelled()) return;
+          setOpenFiles((prev) =>
+            prev.map((file) =>
+              file.path === currentActivePath && !file.modified
+                ? {
+                    ...file,
+                    content: next.content,
+                    version: next.version,
+                    updatedAt: next.updatedAt,
+                    ...buildClearedRemoteState(),
+                  }
+                : file.path === currentActivePath &&
+                    file.modified &&
+                    file.content !== next.content
+                  ? (() => {
+                      if (file.remoteContent === next.content) {
+                        return file;
                       }
-                    : file.path === currentActivePath &&
-                        file.modified &&
-                        file.content !== next.content
-                      ? (() => {
-                          if (file.remoteContent === next.content) {
-                            return file;
-                          }
-                          const sourceInfo =
-                            next.source === "team_member" ||
-                            next.source === "assistant_tool" ||
-                            next.source === "external" ||
-                            next.source === "unknown"
-                              ? {
-                                  source: next.source,
-                                  actor: next.actor,
-                                }
-                              : inferConflictSource(currentActivePath, {
-                                  knownRemoteUpdatedAt: next.updatedAt,
-                                });
-                          return {
-                            ...file,
-                            remoteUpdated: true,
-                            remoteContent: next.content,
-                            remoteVersion: next.version,
-                            remoteUpdatedAt: next.updatedAt,
-                            remoteConflictReason: "background",
-                            remoteConflictSource: sourceInfo.source,
-                            remoteConflictActor: sourceInfo.actor,
-                          };
-                        })()
-                    : file
-                )
-              );
-            } catch {
-              // ignore missing active file during polling
-            }
-          }
+                      const sourceInfo =
+                        next.source === "team_member" ||
+                        next.source === "assistant_tool" ||
+                        next.source === "external" ||
+                        next.source === "unknown"
+                          ? {
+                              source: next.source,
+                              actor: next.actor,
+                            }
+                          : inferConflictSource(currentActivePath, {
+                              knownRemoteUpdatedAt: next.updatedAt,
+                            });
+                      return {
+                        ...file,
+                        remoteUpdated: true,
+                        remoteContent: next.content,
+                        remoteVersion: next.version,
+                        remoteUpdatedAt: next.updatedAt,
+                        remoteConflictReason: "background",
+                        remoteConflictSource: sourceInfo.source,
+                        remoteConflictActor: sourceInfo.actor,
+                      };
+                    })()
+                : file
+            )
+          );
+        } catch {
+          // ignore missing active file during sync
+        }
+      }
 
-          for (const file of currentOpenFiles) {
-            if (file.path === currentActivePath) {
-              continue;
-            }
-            try {
-              const next = await fs.readFileWithMeta(file.path);
-              if (cancelled) {
-                return;
-              }
-              setOpenFiles((prev) =>
-                prev.map((entry) =>
-                  entry.path === file.path && !entry.modified
+      for (const file of currentOpenFiles) {
+        if (file.path === currentActivePath || !shouldReloadPath(file.path)) {
+          continue;
+        }
+        try {
+          const next = await fs.readFileWithMeta(file.path);
+          if (isCancelled()) return;
+          setOpenFiles((prev) =>
+            prev.map((entry) =>
+              entry.path === file.path && !entry.modified
+                ? {
+                    ...entry,
+                    content: next.content,
+                    version: next.version,
+                    updatedAt: next.updatedAt,
+                    ...buildClearedRemoteState(),
+                  }
+                : entry.path === file.path &&
+                    entry.modified &&
+                    entry.content !== next.content
+                  ? entry.remoteContent === next.content
                     ? {
                         ...entry,
-                        content: next.content,
-                        version: next.version,
-                        updatedAt: next.updatedAt,
-                        ...buildClearedRemoteState(),
                       }
-                    : entry.path === file.path &&
-                        entry.modified &&
-                        entry.content !== next.content
-                      ? entry.remoteContent === next.content
-                        ? {
-                            ...entry,
-                          }
-                        : (() => {
-                            const sourceInfo =
-                              next.source === "team_member" ||
-                              next.source === "assistant_tool" ||
-                              next.source === "external" ||
-                              next.source === "unknown"
-                                ? {
-                                    source: next.source,
-                                    actor: next.actor,
-                                  }
-                                : inferConflictSource(file.path, {
-                                    knownRemoteUpdatedAt: next.updatedAt,
-                                  });
-                            return {
-                              ...entry,
-                              remoteUpdated: true,
-                              remoteContent: next.content,
-                              remoteVersion: next.version,
-                              remoteUpdatedAt: next.updatedAt,
-                              remoteConflictReason: "background",
-                              remoteConflictSource: sourceInfo.source,
-                              remoteConflictActor: sourceInfo.actor,
-                            };
-                          })()
-                    : entry
-                )
-              );
-            } catch {
-              // ignore deleted file during polling; tree refresh handles visibility
-            }
-          }
-        } else {
-          lastWorkspaceMtimeRef.current = Math.max(
-            lastWorkspaceMtimeRef.current,
-            result.latestMtime
+                    : (() => {
+                        const sourceInfo =
+                          next.source === "team_member" ||
+                          next.source === "assistant_tool" ||
+                          next.source === "external" ||
+                          next.source === "unknown"
+                            ? {
+                                source: next.source,
+                                actor: next.actor,
+                              }
+                            : inferConflictSource(file.path, {
+                                knownRemoteUpdatedAt: next.updatedAt,
+                              });
+                        return {
+                          ...entry,
+                          remoteUpdated: true,
+                          remoteContent: next.content,
+                          remoteVersion: next.version,
+                          remoteUpdatedAt: next.updatedAt,
+                          remoteConflictReason: "background",
+                          remoteConflictSource: sourceInfo.source,
+                          remoteConflictActor: sourceInfo.actor,
+                        };
+                      })()
+                  : entry
+            )
           );
+        } catch {
+          // ignore deleted file during sync; statBatch handles visibility
         }
-      } catch {
-        // best effort polling only
-      } finally {
-        if (!cancelled) {
-          timer = window.setTimeout(pollWorkspaceChanges, 1500);
-        }
+      }
+    },
+    [
+      fs,
+      inferConflictSource,
+      lastWatchSeqRef,
+      lastWorkspaceMtimeRef,
+      loadTree,
+      refreshDirtyDirectories,
+      setOpenFiles,
+      syncOpenFilesExistence,
+    ]
+  );
+
+  // Real-time WebSocket push (/ws/files) powered by Rust native watcher;
+  // automatically falls back to cursor-based HTTP polling if WS is unavailable.
+  useEffect(() => {
+    let cancelled = false;
+    let pollTimer: number | null = null;
+    let reconnectTimer: number | null = null;
+    let ws: WebSocket | null = null;
+    let wsPushActive = false;
+    let reconnectAttempt = 0;
+
+    const clearPoll = () => {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
       }
     };
 
-    timer = window.setTimeout(pollWorkspaceChanges, 1500);
-    return () => {
-      cancelled = true;
-      if (timer !== null) {
-        window.clearTimeout(timer);
+    const scheduleFallbackPoll = (delayMs = 1500) => {
+      if (cancelled || wsPushActive) return;
+      clearPoll();
+      pollTimer = window.setTimeout(() => {
+        void pollWorkspaceChanges();
+      }, delayMs);
+    };
+
+    const pollWorkspaceChanges = async () => {
+      if (cancelled || wsPushActive) return;
+      try {
+        const result = await fs.fetchChanges(
+          lastWorkspaceMtimeRef.current,
+          lastWatchSeqRef.current
+        );
+        if (cancelled) return;
+        await applyWorkspaceChangePayload(result, () => cancelled);
+      } catch {
+        // best effort fallback polling
+      } finally {
+        scheduleFallbackPoll(1500);
       }
     };
-  }, [activeFilePath, fs, inferConflictSource, loadTree, openFiles]);
+
+    const connectFilesWs = () => {
+      if (cancelled || !token) {
+        scheduleFallbackPoll(1500);
+        return;
+      }
+      try {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const socket = new WebSocket(
+          `${proto}//${window.location.host}/ws/files?token=${encodeURIComponent(token)}`
+        );
+        ws = socket;
+
+        socket.onmessage = (event) => {
+          if (cancelled || ws !== socket) return;
+          try {
+            const msg = JSON.parse(String(event.data || "{}"));
+            if (msg.type === "ready") {
+              if (typeof msg.latestSeq === "number") {
+                lastWatchSeqRef.current = msg.latestSeq;
+              }
+              if (msg.watcherActive) {
+                wsPushActive = true;
+                reconnectAttempt = 0;
+                clearPoll();
+              } else {
+                wsPushActive = false;
+                scheduleFallbackPoll(1500);
+              }
+            } else if (msg.type === "workspace_changes") {
+              void applyWorkspaceChangePayload(msg, () => cancelled);
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+
+        socket.onclose = () => {
+          if (ws === socket) ws = null;
+          wsPushActive = false;
+          if (cancelled) return;
+          scheduleFallbackPoll(1500);
+          const backoff = Math.min(8000, 1000 * Math.pow(2, reconnectAttempt));
+          reconnectAttempt = Math.min(reconnectAttempt + 1, 4);
+          reconnectTimer = window.setTimeout(connectFilesWs, backoff);
+        };
+
+        socket.onerror = () => {
+          // onclose handles fallback & reconnect
+        };
+      } catch {
+        scheduleFallbackPoll(1500);
+      }
+    };
+
+    connectFilesWs();
+    // Safety fallback poll in case WS handshake stalls.
+    scheduleFallbackPoll(2500);
+
+    return () => {
+      cancelled = true;
+      wsPushActive = false;
+      clearPoll();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (ws) {
+        try { ws.close(); } catch { /* ignore */ }
+        ws = null;
+      }
+    };
+  }, [applyWorkspaceChangePayload, fs, lastWatchSeqRef, lastWorkspaceMtimeRef, token, workspaceDir]);
 
 
 
@@ -1640,6 +1779,12 @@ function AuthenticatedApp({
             }}
             onLoadConversation={loadChatConversation}
             fileTree={fileTree}
+            expandedDirs={expandedDirs}
+            loadingDirs={loadingDirs}
+            onToggleExpandDir={toggleDirectoryExpanded}
+            onLoadMoreDir={(dirPath, nextCursor) =>
+              loadDirectoryChildren(dirPath, { cursor: nextCursor, append: true })
+            }
             onCreateEntry={handleCreateEntry}
             onCopyEntry={handleCopyEntry}
             onMoveEntry={handleMoveEntry}
@@ -2086,6 +2231,7 @@ function AuthenticatedApp({
         commandPaletteVisible={commandPaletteVisible}
         commandPaletteMode={commandPaletteMode}
         fileTree={fileTree}
+        onQuickOpenFiles={fs.quickOpenFiles}
         onCloseCommandPalette={() => setCommandPaletteVisible(false)}
         onOpenFile={openFile}
         onRunPaletteCommand={runPaletteCommand}

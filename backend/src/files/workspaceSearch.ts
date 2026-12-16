@@ -2,6 +2,7 @@ import { spawn } from "child_process";
 import path from "path";
 import { rgPath } from "@vscode/ripgrep";
 import { evaluateContextPath } from "../agent/contextPolicy.js";
+import { rustCoreClient, RustCoreError } from "../core/rustCoreClient.js";
 
 export interface WorkspaceSearchResult {
   path: string;
@@ -115,10 +116,51 @@ function buildRipgrepArgs(options: WorkspaceSearchOptions): string[] {
   return args;
 }
 
-export function searchWorkspace(
+export async function searchWorkspace(
   options: WorkspaceSearchOptions
 ): Promise<WorkspaceSearchResponse> {
+  if (options.signal?.aborted) {
+    throw new WorkspaceSearchError("Search cancelled", "ABORTED");
+  }
   const maxResults = Math.max(1, Math.min(options.maxResults ?? 1000, 5000));
+
+  // Prefer in-daemon Rust core-search (zero external rg spawn, zero 64MB buffer).
+  try {
+    const rustResult = await rustCoreClient.searchContent(
+      {
+        workspaceDir: options.workspaceDir,
+        query: options.query,
+        scopePath: options.scopePath,
+        isRegex: options.isRegex,
+        matchCase: options.matchCase,
+        wholeWord: options.wholeWord,
+        include: options.include,
+        exclude: options.exclude,
+        useIgnoreFiles: options.useIgnoreFiles,
+        maxResults,
+      },
+      options.signal,
+    );
+    if (rustResult) {
+      return rustResult;
+    }
+  } catch (err: any) {
+    if (options.signal?.aborted || err?.name === "AbortError") {
+      throw new WorkspaceSearchError("Search cancelled", "ABORTED");
+    }
+    if (err instanceof RustCoreError) {
+      throw new WorkspaceSearchError(err.message, "FAILED");
+    }
+    // Fall through to bundled ripgrep on sidecar transport failure.
+  }
+
+  return searchWorkspaceRipgrepFallback(options, maxResults);
+}
+
+function searchWorkspaceRipgrepFallback(
+  options: WorkspaceSearchOptions,
+  maxResults: number,
+): Promise<WorkspaceSearchResponse> {
   const results: WorkspaceSearchResult[] = [];
   let truncated = false;
 

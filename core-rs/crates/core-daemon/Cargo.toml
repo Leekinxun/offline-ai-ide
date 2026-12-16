@@ -1,0 +1,27 @@
+[package]
+name = "core-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "crownforge-core"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enable when building Windows 7 SP1 x64 binaries with YY-Thunks / VC-LTL5
+# or when linking explicit thunks via CROWNFORGE_WIN7_THUNKS_DIR.
+win7 = []
+
+[dependencies]
+axum.workspace = true
+core-fs = { path = "../core-fs" }
+core-index = { path = "../core-index" }
+core-protocol = { path = "../core-protocol" }
+core-search = { path = "../core-search" }
+core-watch = { path = "../core-watch" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

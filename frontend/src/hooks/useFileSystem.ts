@@ -253,6 +253,53 @@ export async function uploadEntriesInBatches(
   return { uploaded, overwritten };
 }
 
+export interface DirListingEntry {
+  name: string;
+  path: string;
+  type: "file" | "directory";
+  size?: number;
+  mtimeMs: number;
+  hasChildren?: boolean;
+}
+
+export interface DirListingResponse {
+  path: string;
+  entries: DirListingEntry[];
+  totalCount: number;
+  truncated: boolean;
+  nextCursor?: number;
+}
+
+export interface QuickOpenEntry {
+  path: string;
+  name: string;
+  type: "file" | "directory";
+  score: number;
+}
+
+export interface QuickOpenResponse {
+  entries: QuickOpenEntry[];
+  truncated: boolean;
+}
+
+export interface StatBatchEntry {
+  path: string;
+  exists: boolean;
+  type?: "file" | "directory";
+  size?: number;
+  mtimeMs?: number;
+}
+
+export interface WorkspaceChangesResponse {
+  changed: boolean;
+  latestMtime: number;
+  latestSeq?: number;
+  overflow?: boolean;
+  dirtyDirs?: string[];
+  changedFiles?: string[];
+  watcherActive?: boolean;
+}
+
 export interface WorkspaceSearchResult {
   path: string;
   line: number;
@@ -339,13 +386,71 @@ export function useFileSystem(token: string) {
     return res.json();
   }, [authHeaders]);
 
+  const fetchDirChildren = useCallback(
+    async (
+      dirPath = "",
+      options?: { cursor?: number; limit?: number; signal?: AbortSignal }
+    ): Promise<DirListingResponse> => {
+      const params = new URLSearchParams();
+      if (dirPath) params.set("path", dirPath);
+      if (options?.cursor) params.set("cursor", String(options.cursor));
+      if (options?.limit) params.set("limit", String(options.limit));
+      const query = params.toString();
+      const res = await fetch(`${API}/children${query ? `?${query}` : ""}`, {
+        headers: authHeaders(),
+        signal: options?.signal,
+      });
+      if (!res.ok) throw new Error("Failed to load directory children");
+      return res.json();
+    },
+    [authHeaders]
+  );
+
+  const quickOpenFiles = useCallback(
+    async (
+      query: string,
+      options?: { limit?: number; includeDirectories?: boolean; signal?: AbortSignal }
+    ): Promise<QuickOpenResponse> => {
+      const params = new URLSearchParams();
+      if (query) params.set("q", query);
+      if (options?.limit) params.set("limit", String(options.limit));
+      if (options?.includeDirectories) params.set("includeDirectories", "true");
+      const res = await fetch(`${API}/quick-open?${params.toString()}`, {
+        headers: authHeaders(),
+        signal: options?.signal,
+      });
+      if (!res.ok) throw new Error("Failed to search workspace files");
+      return res.json();
+    },
+    [authHeaders]
+  );
+
+  const statBatch = useCallback(
+    async (paths: string[]): Promise<StatBatchEntry[]> => {
+      if (paths.length === 0) return [];
+      const res = await fetch(`${API}/stat-batch`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ paths }),
+      });
+      if (!res.ok) throw new Error("Failed to stat workspace files");
+      const payload = (await res.json()) as { entries?: StatBatchEntry[] };
+      return Array.isArray(payload.entries) ? payload.entries : [];
+    },
+    [authHeaders]
+  );
+
   const fetchChanges = useCallback(
     async (
-      since: number
-    ): Promise<{ changed: boolean; latestMtime: number }> => {
+      since: number,
+      sinceSeq?: number | null
+    ): Promise<WorkspaceChangesResponse> => {
       const params = new URLSearchParams({
         since: String(since),
       });
+      if (typeof sinceSeq === "number" && Number.isFinite(sinceSeq) && sinceSeq >= 0) {
+        params.set("sinceSeq", String(Math.floor(sinceSeq)));
+      }
       const res = await fetch(`${API}/changes?${params.toString()}`, {
         headers: authHeaders(),
       });
@@ -676,6 +781,9 @@ export function useFileSystem(token: string) {
   return useMemo(
     () => ({
       fetchTree,
+      fetchDirChildren,
+      quickOpenFiles,
+      statBatch,
       fetchChanges,
       fetchGitStatus,
       searchWorkspace,
@@ -697,6 +805,9 @@ export function useFileSystem(token: string) {
     }),
     [
       fetchTree,
+      fetchDirChildren,
+      quickOpenFiles,
+      statBatch,
       fetchChanges,
       fetchGitStatus,
       searchWorkspace,

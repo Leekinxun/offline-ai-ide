@@ -1,12 +1,24 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { FILE_TREE_TAG_NAME, preparePresortedFileTreeInput } from "@pierre/trees";
-import { FileTree as PierreFileTree, useFileTree } from "@pierre/trees/react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  File,
+  FileCode2,
+  FileJson,
+  FileText,
+  Folder,
+  FolderOpen,
+  Loader2,
+} from "lucide-react";
 import "./FileTree.css";
 import { FileNode, TeamClaim, TeamPresence } from "../types";
 import { useI18n } from "../i18n";
-import { buildTreeInput, fromTreePath, getExpandedTreePaths, restoreTreeExpansion, syncTreeSelection } from "./fileTreeAdapter";
 
 export const FILE_TREE_DRAG_TYPE = "application/x-crewforge-file-path";
+
+const ROW_HEIGHT = 28;
+const OVERSCAN_ROWS = 10;
 
 interface FileTreeProps {
   nodes: FileNode[];
@@ -14,6 +26,10 @@ interface FileTreeProps {
   selectedPaths: Set<string>;
   multiSelectEnabled: boolean;
   canEditWorkspace?: boolean;
+  expandedDirs?: Set<string>;
+  loadingDirs?: Set<string>;
+  onToggleExpand?: (dirPath: string, expanded?: boolean) => void | Promise<void>;
+  onLoadMore?: (dirPath: string, nextCursor: number) => void | Promise<void>;
   onFileSelect: (path: string) => void;
   onToggleSelect: (path: string, selected: boolean) => void;
   onDownload: (path: string, type: FileNode["type"]) => void;
@@ -26,254 +42,497 @@ interface FileTreeProps {
   filterQuery?: string;
 }
 
-/** The beta renderer has text decorations, not interactive React row slots. */
-const TREE_ROW_CSS = `
-  [data-type="item"] { border-radius: 4px; margin: 0; font-size: 12px; overflow: hidden; }
-  [data-truncate-container] { --truncate-internal-single-line-height: var(--trees-row-height, 29px); height: var(--trees-row-height, 29px); }
-  [data-item-section="decoration"] { padding-inline: 2px; }
-  [data-item-section="decoration"] > span { display: flex; align-items: center; gap: 5px; }
-  [data-item-section="decoration"] > span > span:first-child,
-  [data-item-section="decoration"] > span > span:last-child {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 20px; height: 22px; border-radius: 4px; cursor: pointer;
-  }
-  [data-item-section="decoration"] > span > span:first-child { opacity: 0; }
-  [data-item-section="decoration"] > span > span:last-child { font-size: 17px; opacity: 0; }
-  [data-item-section="decoration"] > span > span:nth-child(2) {
-    font-size: 10px; max-width: 80px; overflow: hidden; text-overflow: ellipsis;
-    white-space: nowrap; color: var(--trees-fg-muted);
-  }
-  :host([data-multi-select="true"]) [data-item-section="decoration"] > span > span:first-child,
-  [data-type="item"]:hover [data-item-section="decoration"] > span > span:first-child,
-  [data-item-selected="true"] [data-item-section="decoration"] > span > span:first-child,
-  [data-type="item"]:focus-visible [data-item-section="decoration"] > span > span:first-child,
-  [data-type="item"]:hover [data-item-section="decoration"] > span > span:last-child,
-  [data-type="item"]:focus-visible [data-item-section="decoration"] > span > span:last-child { opacity: 1; }
-  [data-item-section="decoration"] > span > span:first-child:hover,
-  [data-item-section="decoration"] > span > span:last-child:hover { background: var(--trees-bg-muted); }
-  :host([data-read-only="true"]) [data-item-section="decoration"] > span > span:first-child { cursor: default; opacity: .35; }
-`;
+type FlatRow =
+  | {
+      kind: "node";
+      key: string;
+      node: FileNode;
+      depth: number;
+      parentPath: string;
+      expanded: boolean;
+      loading: boolean;
+    }
+  | {
+      kind: "load-more";
+      key: string;
+      dirPath: string;
+      nextCursor: number;
+      remaining: number;
+      depth: number;
+    };
 
-function eventRow(event: Event): HTMLElement | undefined {
-  // event.target is the custom element after Shadow DOM retargeting.
-  return event.composedPath().find((entry): entry is HTMLElement =>
-    entry instanceof HTMLElement && entry.dataset.itemPath !== undefined && entry.dataset.type === "item",
-  );
+function pickFileIcon(name: string) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) {
+    return <FileJson size={14} className="cf-tree-icon cf-tree-icon-json" aria-hidden="true" />;
+  }
+  if (
+    lower.endsWith(".ts") ||
+    lower.endsWith(".tsx") ||
+    lower.endsWith(".js") ||
+    lower.endsWith(".jsx") ||
+    lower.endsWith(".mjs") ||
+    lower.endsWith(".cjs") ||
+    lower.endsWith(".rs") ||
+    lower.endsWith(".py") ||
+    lower.endsWith(".go") ||
+    lower.endsWith(".java") ||
+    lower.endsWith(".c") ||
+    lower.endsWith(".cpp") ||
+    lower.endsWith(".h") ||
+    lower.endsWith(".css") ||
+    lower.endsWith(".html") ||
+    lower.endsWith(".sh")
+  ) {
+    return <FileCode2 size={14} className="cf-tree-icon cf-tree-icon-code" aria-hidden="true" />;
+  }
+  if (lower.endsWith(".md") || lower.endsWith(".txt") || lower.endsWith(".log") || lower.endsWith(".toml") || lower.endsWith(".yml") || lower.endsWith(".yaml")) {
+    return <FileText size={14} className="cf-tree-icon cf-tree-icon-text" aria-hidden="true" />;
+  }
+  return <File size={14} className="cf-tree-icon cf-tree-icon-file" aria-hidden="true" />;
 }
 
-function decorationAction(event: Event): "select" | "download" | undefined {
-  for (const entry of event.composedPath()) {
-    if (!(entry instanceof HTMLElement)) continue;
-    if (entry.parentElement?.parentElement?.dataset.itemSection !== "decoration") continue;
-    const index = Array.from(entry.parentElement.children).indexOf(entry);
-    if (index === 0) return "select";
-    if (index === 2) return "download";
-  }
-}
-
-export const FileTree: React.FC<FileTreeProps> = (props) => {
+export const FileTree: React.FC<FileTreeProps> = ({
+  nodes,
+  activeFilePath,
+  selectedPaths,
+  multiSelectEnabled,
+  canEditWorkspace = true,
+  expandedDirs: controlledExpandedDirs,
+  loadingDirs,
+  onToggleExpand,
+  onLoadMore,
+  onFileSelect,
+  onToggleSelect,
+  onDownload,
+  onContextMenu,
+  onRootContextMenu,
+  onDropFiles,
+  onMoveEntry,
+  claims,
+  presence,
+  filterQuery,
+}) => {
   const { t } = useI18n();
-  const latest = useRef(props);
-  latest.current = props;
-  const shellRef = useRef<HTMLDivElement>(null);
-  const input = useMemo(() => buildTreeInput(props.nodes), [props.nodes]);
-  const inputRef = useRef(input);
-  inputRef.current = input;
-  const preparedInput = useMemo(() => preparePresortedFileTreeInput(input.paths), [input]);
-  const isFiltering = Boolean(props.filterQuery?.trim());
-  const expansionRef = useRef({ filtering: isFiltering, directoryPaths: input.directoryPaths, saved: [] as string[] });
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [localExpanded, setLocalExpanded] = useState<Set<string>>(() => new Set());
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(480);
+  const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
-  const { model } = useFileTree({
-    preparedInput,
-    initialExpansion: "closed",
-    flattenEmptyDirectories: false,
-    itemHeight: 29,
-    overscan: 8,
-    icons: { set: "standard", colored: true },
-    search: false,
-    // Persist through the existing filesystem callbacks before refreshing the
-    // tree. Capture handlers prevent the library's optimistic in-memory move.
-    dragAndDrop: {
-      canDrag: () => latest.current.canEditWorkspace !== false,
-      // Touch gestures can bypass native DragEvents. They must never perform
-      // a model-only move that the filesystem has not acknowledged.
-      canDrop: () => false,
-    },
-    composition: {
-      contextMenu: {
-        enabled: true,
-        triggerMode: "right-click",
-        onOpen: (item, context) => {
-          const node = inputRef.current.nodesByPath.get(fromTreePath(item.path));
-          if (node) latest.current.onContextMenu({ clientX: context.anchorRect.left, clientY: context.anchorRect.top }, node);
-          // Sidebar owns the app menu, permission checks, and dialogs. Avoid
-          // leaving an empty library menu/wash above that surface.
-          context.close({ restoreFocus: false });
-        },
-      },
-    },
-    renderRowDecoration: ({ item }) => {
-      const path = fromTreePath(item.path);
-      const current = latest.current;
-      const claim = current.claims?.find((entry) => entry.path === path);
-      const viewers = current.presence?.filter((entry) => entry.activeFilePath === path).length || 0;
-      return {
-        text: "",
-        parts: [
-          { text: current.selectedPaths.has(path) ? "☑" : "☐", color: "var(--trees-accent)" },
-          { text: claim ? `✋ ${claim.username}` : viewers ? `${viewers} 👀` : "" },
-          { text: "↓" },
-        ],
-      };
-    },
-    unsafeCSS: TREE_ROW_CSS,
-  });
 
-  useLayoutEffect(() => {
-    const previous = expansionRef.current;
-    if (!previous.filtering) previous.saved = getExpandedTreePaths(model, previous.directoryPaths);
-    const expandedPaths = isFiltering ? input.directoryPaths : previous.saved;
-    model.resetPaths({ preparedInput, initialExpandedPaths: expandedPaths });
-    restoreTreeExpansion(model, input.directoryPaths, expandedPaths);
-    expansionRef.current = { filtering: isFiltering, directoryPaths: input.directoryPaths, saved: previous.saved };
-  }, [input.directoryPaths, isFiltering, model, preparedInput]);
+  const isFiltering = Boolean(filterQuery?.trim());
+  const effectiveExpanded = controlledExpandedDirs ?? localExpanded;
 
-  useLayoutEffect(() => {
-    syncTreeSelection(model, props.selectedPaths);
-    const host = model.getFileTreeContainer();
-    if (host) model.render({ fileTreeContainer: host });
-  }, [model, preparedInput, props.selectedPaths, props.claims, props.presence]);
+  const claimsByPath = useMemo(() => {
+    const map = new Map<string, TeamClaim>();
+    if (claims) {
+      for (const claim of claims) map.set(claim.path, claim);
+    }
+    return map;
+  }, [claims]);
 
-  // App-owned metadata/styles only: navigation and virtualization stay on the
-  // public model. No interactive element is inserted into a treeitem button.
-  useEffect(() => {
-    const host = shellRef.current?.querySelector<HTMLElement>(FILE_TREE_TAG_NAME);
-    const root = host?.shadowRoot;
-    if (!root) return;
-    const labelRows = () => {
-      root.querySelector('[role="tree"]')?.setAttribute("aria-label", t("sidebar.explorer"));
-      for (const row of root.querySelectorAll<HTMLElement>('[role="treeitem"]')) {
-        row.setAttribute("aria-keyshortcuts", "Alt+D Control+Space Meta+Space");
-        const downloadLabel = t(row.dataset.itemType === "folder" ? "sidebar.downloadFolder" : "sidebar.downloadFile");
-        row.setAttribute("aria-description", `${t("sidebar.selectForBatchDelete")} (Control/Command+Space); ${downloadLabel} (Alt+D)`);
-        const parts = row.querySelectorAll<HTMLElement>('[data-item-section="decoration"] > span > span');
-        if (parts[0]) parts[0].title = `${t("sidebar.selectForBatchDelete")} (Control/Command+Space)`;
-        if (parts[2]) parts[2].title = `${downloadLabel} (Alt+D)`;
+  const viewersByPath = useMemo(() => {
+    const map = new Map<string, number>();
+    if (presence) {
+      for (const entry of presence) {
+        if (entry.activeFilePath) {
+          map.set(entry.activeFilePath, (map.get(entry.activeFilePath) || 0) + 1);
+        }
+      }
+    }
+    return map;
+  }, [presence]);
+
+  const flatRows = useMemo<FlatRow[]>(() => {
+    const rows: FlatRow[] = [];
+    const visit = (entries: readonly FileNode[], depth: number, parentPath: string) => {
+      for (const node of entries) {
+        const isDir = node.type === "directory";
+        const expanded = isDir && (isFiltering || effectiveExpanded.has(node.path));
+        const loading = isDir && Boolean(loadingDirs?.has(node.path));
+        rows.push({
+          kind: "node",
+          key: node.path,
+          node,
+          depth,
+          parentPath,
+          expanded,
+          loading,
+        });
+        if (expanded && node.children && node.children.length > 0) {
+          visit(node.children, depth + 1, node.path);
+          if (!isFiltering && node.truncated && typeof node.nextCursor === "number") {
+            const remaining = Math.max(0, (node.totalCount ?? node.children.length) - node.children.length);
+            rows.push({
+              kind: "load-more",
+              key: `__more__:${node.path}:${node.nextCursor}`,
+              dirPath: node.path,
+              nextCursor: node.nextCursor,
+              remaining,
+              depth: depth + 1,
+            });
+          }
+        }
       }
     };
-    labelRows();
-    const observer = new MutationObserver(labelRows);
-    observer.observe(root, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [model, t]);
+    visit(nodes, 0, "");
+    return rows;
+  }, [effectiveExpanded, isFiltering, loadingDirs, nodes]);
 
   useEffect(() => {
-    const host = shellRef.current?.querySelector<HTMLElement>(FILE_TREE_TAG_NAME);
-    const root = host?.shadowRoot;
-    if (!root) return;
-    const style = document.createElement("style");
-    style.dataset.crewforgeTreeState = "true";
-    const activePath = props.activeFilePath;
-    style.textContent = [
-      activePath ? `[data-item-path="${CSS.escape(activePath)}"] { background: rgba(var(--accent-rgb, 40, 103, 214), 0.16); box-shadow: inset 2px 0 var(--trees-accent); }
-      [data-item-path="${CSS.escape(activePath)}"] [data-item-section="decoration"] > span > span:last-child { opacity: 1; }` : "",
-      dropTargetPath ? `[data-item-path="${CSS.escape(`${dropTargetPath}/`)}"] { background: rgba(var(--accent-rgb, 40, 103, 214), 0.2); box-shadow: inset 0 0 0 1px var(--trees-accent); }` : "",
-    ].join("\n");
-    root.append(style);
-    return () => style.remove();
-  }, [dropTargetPath, model, props.activeFilePath]);
+    const el = scrollRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      const h = el.clientHeight;
+      if (h > 0) setViewportHeight(h);
+    };
+    updateHeight();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(updateHeight);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    window.addEventListener("resize", updateHeight);
+    return () => window.removeEventListener("resize", updateHeight);
+  }, []);
 
-  const nodeForEvent = (event: Event) => {
-    const row = eventRow(event);
-    return row?.dataset.itemPath ? input.nodesByPath.get(fromTreePath(row.dataset.itemPath)) : undefined;
-  };
-  const toggleSelection = (node: FileNode) => props.onToggleSelect(node.path, !props.selectedPaths.has(node.path));
-  const activate = (node: FileNode, toggle: boolean) => {
-    const item = model.getItem(node.path);
-    item?.focus();
-    if (toggle) toggleSelection(node);
-    else if (node.type === "file") props.onFileSelect(node.path);
-    else if (item && "toggle" in item && !isFiltering) item.toggle();
-  };
-  const stop = (event: React.SyntheticEvent) => { event.preventDefault(); event.stopPropagation(); };
+  const handleToggleDirectory = useCallback(
+    (dirPath: string, explicit?: boolean) => {
+      if (isFiltering) return;
+      if (onToggleExpand) {
+        void onToggleExpand(dirPath, explicit);
+        return;
+      }
+      setLocalExpanded((prev) => {
+        const next = new Set(prev);
+        const shouldExpand = explicit ?? !next.has(dirPath);
+        if (shouldExpand) next.add(dirPath);
+        else next.delete(dirPath);
+        return next;
+      });
+    },
+    [isFiltering, onToggleExpand]
+  );
+
+  const toggleSelection = useCallback(
+    (node: FileNode) => {
+      if (!canEditWorkspace) return;
+      onToggleSelect(node.path, !selectedPaths.has(node.path));
+    },
+    [canEditWorkspace, onToggleSelect, selectedPaths]
+  );
+
+  const activateNode = useCallback(
+    (node: FileNode, selectMode: boolean) => {
+      if (selectMode) {
+        toggleSelection(node);
+      } else if (node.type === "file") {
+        onFileSelect(node.path);
+      } else {
+        handleToggleDirectory(node.path);
+      }
+    },
+    [handleToggleDirectory, onFileSelect, toggleSelection]
+  );
+
+  const scrollIndexIntoView = useCallback((index: number) => {
+    const el = scrollRef.current;
+    if (!el || index < 0) return;
+    const rowTop = index * ROW_HEIGHT;
+    const rowBottom = rowTop + ROW_HEIGHT;
+    if (rowTop < el.scrollTop) {
+      el.scrollTop = rowTop;
+    } else if (rowBottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = rowBottom - el.clientHeight;
+    }
+  }, []);
+
+  const handleKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (flatRows.length === 0) return;
+      const currentIdx = focusedIndex >= 0 && focusedIndex < flatRows.length ? focusedIndex : 0;
+      const currentRow = flatRows[currentIdx];
+
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const next = Math.min(flatRows.length - 1, currentIdx + 1);
+        setFocusedIndex(next);
+        scrollIndexIntoView(next);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const prev = Math.max(0, currentIdx - 1);
+        setFocusedIndex(prev);
+        scrollIndexIntoView(prev);
+        return;
+      }
+      if (currentRow.kind === "load-more") {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          void onLoadMore?.(currentRow.dirPath, currentRow.nextCursor);
+        }
+        return;
+      }
+
+      const node = currentRow.node;
+      if (event.altKey && event.key.toLowerCase() === "d") {
+        event.preventDefault();
+        void onDownload(node.path, node.type);
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key === " ") {
+        event.preventDefault();
+        toggleSelection(node);
+        return;
+      }
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        activateNode(node, multiSelectEnabled || event.ctrlKey || event.metaKey);
+        return;
+      }
+      if (event.key === "ArrowRight" && node.type === "directory") {
+        event.preventDefault();
+        if (!currentRow.expanded) {
+          handleToggleDirectory(node.path, true);
+        } else if (currentIdx + 1 < flatRows.length) {
+          setFocusedIndex(currentIdx + 1);
+          scrollIndexIntoView(currentIdx + 1);
+        }
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        if (node.type === "directory" && currentRow.expanded && !isFiltering) {
+          handleToggleDirectory(node.path, false);
+        } else if (currentRow.parentPath) {
+          const parentIdx = flatRows.findIndex(
+            (r) => r.kind === "node" && r.node.path === currentRow.parentPath
+          );
+          if (parentIdx >= 0) {
+            setFocusedIndex(parentIdx);
+            scrollIndexIntoView(parentIdx);
+          }
+        }
+      }
+    },
+    [
+      activateNode,
+      flatRows,
+      focusedIndex,
+      handleToggleDirectory,
+      isFiltering,
+      multiSelectEnabled,
+      onDownload,
+      onLoadMore,
+      scrollIndexIntoView,
+      toggleSelection,
+    ]
+  );
+
+  const totalHeight = flatRows.length * ROW_HEIGHT;
+  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN_ROWS);
+  const endIndex = Math.min(
+    flatRows.length,
+    Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN_ROWS
+  );
+  const visibleSlice = flatRows.slice(startIndex, endIndex);
 
   return (
-    <div className="crewforge-file-tree-shell" ref={shellRef}>
-      <PierreFileTree
-        model={model}
-        data-multi-select={props.multiSelectEnabled ? "true" : "false"}
-        data-read-only={props.canEditWorkspace === false ? "true" : "false"}
-        onClickCapture={(event) => {
-          const node = nodeForEvent(event.nativeEvent);
-          if (!node) return;
-          stop(event);
-          const action = decorationAction(event.nativeEvent);
-          if (action === "download") { void props.onDownload(node.path, node.type); return; }
-          if (action === "select") { if (props.canEditWorkspace !== false) toggleSelection(node); return; }
-          activate(node, props.multiSelectEnabled || event.ctrlKey || event.metaKey);
-        }}
-        onKeyDownCapture={(event) => {
-          if (!eventRow(event.nativeEvent)) return;
-          const item = model.getFocusedItem();
-          const node = item && input.nodesByPath.get(fromTreePath(item.getPath()));
-          if (!node) return;
-          if (event.altKey && event.key.toLowerCase() === "d") { stop(event); void props.onDownload(node.path, node.type); }
-          else if ((event.ctrlKey || event.metaKey) && event.key === " ") { stop(event); toggleSelection(node); }
-          else if (event.key === "Enter" || event.key === " ") { stop(event); activate(node, props.multiSelectEnabled || event.ctrlKey || event.metaKey); }
-          else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") stop(event);
-          else if (event.shiftKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-            stop(event);
-            if (event.key === "ArrowDown") model.focusNextItem(); else model.focusPreviousItem();
-          } else if (event.key === "ArrowRight" && node.type === "file") stop(event);
-          else if (event.key === "ArrowLeft" && isFiltering) { stop(event); model.focusParentItem(); }
-        }}
-        onContextMenu={(event) => {
-          if (eventRow(event.nativeEvent)) {
-            event.stopPropagation();
-            return;
-          }
-          if (props.onRootContextMenu) {
-            event.preventDefault();
-            event.stopPropagation();
-            props.onRootContextMenu({ clientX: event.clientX, clientY: event.clientY });
-          }
-        }}
-        onTouchStartCapture={(event) => {
-          if (eventRow(event.nativeEvent)) event.stopPropagation();
-        }}
-        onDragStartCapture={(event) => {
-          const node = nodeForEvent(event.nativeEvent);
-          if (!node) return;
+    <div
+      ref={scrollRef}
+      className="crewforge-file-tree-shell cf-virtual-tree"
+      role="tree"
+      aria-label={t("sidebar.explorer")}
+      tabIndex={0}
+      data-multi-select={multiSelectEnabled ? "true" : "false"}
+      data-read-only={!canEditWorkspace ? "true" : "false"}
+      onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+      onKeyDown={handleKeyDown}
+      onContextMenu={(event) => {
+        if ((event.target as HTMLElement)?.closest("[data-tree-row]")) return;
+        if (onRootContextMenu) {
+          event.preventDefault();
           event.stopPropagation();
-          if (props.canEditWorkspace === false) { event.preventDefault(); return; }
-          event.dataTransfer.effectAllowed = "move";
-          event.dataTransfer.setData(FILE_TREE_DRAG_TYPE, node.path);
-          event.dataTransfer.setData("text/plain", node.path);
-        }}
-        onDragEndCapture={(event) => { event.stopPropagation(); setDropTargetPath(null); }}
-        onDragOverCapture={(event) => {
-          const node = nodeForEvent(event.nativeEvent);
-          const internal = event.dataTransfer.types.includes(FILE_TREE_DRAG_TYPE);
-          if (props.canEditWorkspace === false || node?.type !== "directory" || (!internal && !event.dataTransfer.types.includes("Files"))) return;
-          stop(event);
-          event.dataTransfer.dropEffect = internal ? "move" : "copy";
-          setDropTargetPath(node.path);
-        }}
-        onDragLeaveCapture={(event) => {
-          const row = eventRow(event.nativeEvent);
-          if (!(event.relatedTarget instanceof Node) || !row?.contains(event.relatedTarget)) setDropTargetPath(null);
-        }}
-        onDropCapture={(event) => {
-          const node = nodeForEvent(event.nativeEvent);
-          if (props.canEditWorkspace === false || node?.type !== "directory") return;
-          const sourcePath = event.dataTransfer.getData(FILE_TREE_DRAG_TYPE);
-          if (!sourcePath && !event.dataTransfer.files.length) return;
-          stop(event);
-          setDropTargetPath(null);
-          if (sourcePath) props.onMoveEntry(sourcePath, node.path);
-          else props.onDropFiles(node.path, event.dataTransfer.files);
-        }}
-      />
+          onRootContextMenu({ clientX: event.clientX, clientY: event.clientY });
+        }
+      }}
+    >
+      <div className="cf-virtual-tree-spacer" style={{ height: totalHeight }}>
+        {visibleSlice.map((row, offset) => {
+          const index = startIndex + offset;
+          const translateY = index * ROW_HEIGHT;
+
+          if (row.kind === "load-more") {
+            return (
+              <div
+                key={row.key}
+                className="cf-tree-row cf-tree-load-more"
+                style={{
+                  transform: `translateY(${translateY}px)`,
+                  paddingLeft: `${12 + row.depth * 14}px`,
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void onLoadMore?.(row.dirPath, row.nextCursor);
+                }}
+              >
+                <span>
+                  {row.remaining > 0 ? `加载更多 (${row.remaining})...` : "加载更多..."}
+                </span>
+              </div>
+            );
+          }
+
+          const { node, depth, expanded, loading } = row;
+          const isDir = node.type === "directory";
+          const isActive = activeFilePath === node.path;
+          const isSelected = selectedPaths.has(node.path);
+          const isFocused = focusedIndex === index;
+          const isDropTarget = isDir && dropTargetPath === node.path;
+          const claim = claimsByPath.get(node.path);
+          const viewers = viewersByPath.get(node.path) || 0;
+          const downloadLabel = t(isDir ? "sidebar.downloadFolder" : "sidebar.downloadFile");
+          const canExpand = isDir && (node.hasChildren !== false || (node.children?.length ?? 0) > 0);
+
+          return (
+            <div
+              key={row.key}
+              data-tree-row="true"
+              data-item-path={node.path}
+              data-item-type={isDir ? "folder" : "file"}
+              role="treeitem"
+              aria-expanded={isDir ? expanded : undefined}
+              aria-selected={isSelected || isActive}
+              aria-level={depth + 1}
+              draggable={canEditWorkspace}
+              className={[
+                "cf-tree-row",
+                isActive ? "is-active" : "",
+                isSelected ? "is-selected" : "",
+                isFocused ? "is-focused" : "",
+                isDropTarget ? "is-drop-target" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+              style={{
+                transform: `translateY(${translateY}px)`,
+                paddingLeft: `${8 + depth * 14}px`,
+              }}
+              onClick={(event) => {
+                event.stopPropagation();
+                setFocusedIndex(index);
+                activateNode(node, multiSelectEnabled || event.ctrlKey || event.metaKey);
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setFocusedIndex(index);
+                onContextMenu({ clientX: event.clientX, clientY: event.clientY }, node);
+              }}
+              onDragStart={(event) => {
+                event.stopPropagation();
+                if (!canEditWorkspace) {
+                  event.preventDefault();
+                  return;
+                }
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData(FILE_TREE_DRAG_TYPE, node.path);
+                event.dataTransfer.setData("text/plain", node.path);
+              }}
+              onDragEnd={(event) => {
+                event.stopPropagation();
+                setDropTargetPath(null);
+              }}
+              onDragOver={(event) => {
+                if (!canEditWorkspace || !isDir) return;
+                const internal = event.dataTransfer.types.includes(FILE_TREE_DRAG_TYPE);
+                const external = event.dataTransfer.types.includes("Files");
+                if (!internal && !external) return;
+                event.preventDefault();
+                event.stopPropagation();
+                event.dataTransfer.dropEffect = internal ? "move" : "copy";
+                if (dropTargetPath !== node.path) setDropTargetPath(node.path);
+              }}
+              onDragLeave={(event) => {
+                if (
+                  !(event.relatedTarget instanceof Node) ||
+                  !event.currentTarget.contains(event.relatedTarget)
+                ) {
+                  if (dropTargetPath === node.path) setDropTargetPath(null);
+                }
+              }}
+              onDrop={(event) => {
+                if (!canEditWorkspace || !isDir) return;
+                const sourcePath = event.dataTransfer.getData(FILE_TREE_DRAG_TYPE);
+                if (!sourcePath && event.dataTransfer.files.length === 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                setDropTargetPath(null);
+                if (sourcePath) onMoveEntry(sourcePath, node.path);
+                else onDropFiles(node.path, event.dataTransfer.files);
+              }}
+            >
+              <span className="cf-tree-twistie" aria-hidden="true">
+                {isDir ? (
+                  loading ? (
+                    <Loader2 size={12} className="cf-tree-spin" />
+                  ) : canExpand ? (
+                    expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
+                  ) : null
+                ) : null}
+              </span>
+              <span className="cf-tree-kind-icon" aria-hidden="true">
+                {isDir ? (
+                  expanded ? (
+                    <FolderOpen size={14} className="cf-tree-icon cf-tree-icon-folder" />
+                  ) : (
+                    <Folder size={14} className="cf-tree-icon cf-tree-icon-folder" />
+                  )
+                ) : (
+                  pickFileIcon(node.name)
+                )}
+              </span>
+              <span className="cf-tree-label" title={node.path}>
+                {node.name}
+              </span>
+              <span className="cf-tree-actions">
+                {(claim || viewers > 0) && (
+                  <span className="cf-tree-presence" title={claim ? claim.username : `${viewers}`}>
+                    {claim ? `✋ ${claim.username}` : `${viewers} 👀`}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="cf-tree-action-btn cf-tree-select-btn"
+                  title={`${t("sidebar.selectForBatchDelete")} (Control/Command+Space)`}
+                  disabled={!canEditWorkspace}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggleSelection(node);
+                  }}
+                >
+                  {isSelected ? "☑" : "☐"}
+                </button>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="cf-tree-action-btn cf-tree-download-btn"
+                  title={`${downloadLabel} (Alt+D)`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void onDownload(node.path, node.type);
+                  }}
+                >
+                  <Download size={12} aria-hidden="true" />
+                </button>
+              </span>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 };

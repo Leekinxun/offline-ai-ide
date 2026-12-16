@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BookOpen, Bot, Bug, CircleAlert, Command, FileCode2, GitBranch, History, Search, Settings, ShieldCheck, Sparkles, TerminalSquare, TestTube2, Users, WandSparkles, X, Plus } from "lucide-react";
 import { FileNode } from "../types";
+import type { QuickOpenEntry, QuickOpenResponse } from "../hooks/useFileSystem";
 import { useI18n } from "../i18n";
 import { useModalDialogFocus } from "./useModalDialogFocus";
 import "./CommandPalette.css";
@@ -11,6 +12,10 @@ interface CommandPaletteProps {
   visible: boolean;
   mode: CommandPaletteMode;
   tree: FileNode[];
+  onQuickOpenFiles?: (
+    query: string,
+    options?: { limit?: number; includeDirectories?: boolean; signal?: AbortSignal }
+  ) => Promise<QuickOpenResponse>;
   onClose: () => void;
   onOpenFile: (path: string) => void;
   onRunCommand: (command: string) => void;
@@ -38,6 +43,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   visible,
   mode,
   tree,
+  onQuickOpenFiles,
   onClose,
   onOpenFile,
   onRunCommand,
@@ -46,6 +52,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [remoteFiles, setRemoteFiles] = useState<QuickOpenEntry[] | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useModalDialogFocus<HTMLDivElement>({ open: visible, onClose, initialFocusRef: inputRef });
 
@@ -53,14 +60,50 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (!visible) return;
     setQuery("");
     setSelectedIndex(0);
+    setRemoteFiles(null);
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [visible, mode]);
 
+  useEffect(() => {
+    if (!visible || mode !== "files" || !onQuickOpenFiles) {
+      setRemoteFiles(null);
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await onQuickOpenFiles(query, {
+          limit: 80,
+          includeDirectories: false,
+          signal: controller.signal,
+        });
+        if (active) setRemoteFiles(res.entries);
+      } catch {
+        if (active && !controller.signal.aborted) setRemoteFiles(null);
+      }
+    }, query ? 90 : 0);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [mode, onQuickOpenFiles, query, visible]);
+
   const items = useMemo<PaletteItem[]>(() => {
     const normalized = query.trim().toLowerCase();
-    const files = flattenFiles(tree);
 
     if (mode === "files") {
+      if (remoteFiles !== null) {
+        return remoteFiles.map((file) => ({
+          id: `file:${file.path}`,
+          label: file.name,
+          description: file.path,
+          icon: <FileCode2 size={16} />,
+          action: () => onOpenFile(file.path),
+        }));
+      }
+      const files = flattenFiles(tree);
       return files
         .filter((file) =>
           !normalized || `${file.name} ${file.path}`.toLowerCase().includes(normalized)

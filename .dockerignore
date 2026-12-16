@@ -1,5 +1,7 @@
 node_modules/
 dist/
+core-rs/target/
+backend/vendor/core/
 __pycache__/
 *.pyc
 .env

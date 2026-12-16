@@ -90,6 +90,7 @@ export const ContextReferencePicker = forwardRef<ContextReferencePickerHandle, P
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [symbols, setSymbols] = useState<ContextReference[]>([]);
   const [symbolStatus, setSymbolStatus] = useState("");
+  const [remoteFileCandidates, setRemoteFileCandidates] = useState<ContextReference[] | null>(null);
   const listId = useRef(`reference-picker-${Math.random().toString(36).slice(2)}`).current;
 
   // 暴露给外部（例如底栏 @ 按钮）手动打开选择器
@@ -106,9 +107,54 @@ export const ContextReferencePicker = forwardRef<ContextReferencePickerHandle, P
   const open = manualOpen || Boolean(mention && dismissed !== `${mention.start}:${query}`);
   const symbolQuery = query.startsWith("symbol:") ? query.slice(7) : null;
   const candidates = useMemo(
-    () => (symbolQuery === null ? referenceCandidates(files, query) : symbols),
-    [files, query, symbolQuery, symbols]
+    () =>
+      symbolQuery === null
+        ? remoteFileCandidates ?? referenceCandidates(files, query)
+        : symbols,
+    [files, query, remoteFileCandidates, symbolQuery, symbols]
   );
+
+  useEffect(() => {
+    if (!open || symbolQuery !== null || !token) {
+      setRemoteFileCandidates(null);
+      return;
+    }
+    const controller = new AbortController();
+    let current = true;
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        q: query,
+        limit: "40",
+        includeDirectories: "true",
+      });
+      void fetch(`/api/files/quick-open?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      })
+        .then(async (response) => {
+          if (!response.ok) throw new Error("quick-open failed");
+          const payload = (await response.json()) as {
+            entries?: Array<{ path: string; type: "file" | "directory" }>;
+          };
+          if (!current) return;
+          const mapped: ContextReference[] = (payload.entries || []).map((entry) => ({
+            kind: entry.type === "directory" ? "folder" : "file",
+            path: entry.path,
+          }));
+          setRemoteFileCandidates(mapped);
+        })
+        .catch(() => {
+          if (current && !controller.signal.aborted) {
+            setRemoteFileCandidates(null);
+          }
+        });
+    }, query ? 100 : 0);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query, symbolQuery, token, workspaceDir]);
 
   useEffect(() => {
     setSymbols([]);

@@ -5,6 +5,7 @@
   "description": "CrownForge AI coding workbench",
   "scripts": {
     "dev:electron": "node desktop/scripts/dev-electron.cjs",
+    "build:core": "node core-rs/scripts/build-core.mjs host",
     "build:frontend": "npm run build --prefix frontend",
     "build:backend": "npm run build --prefix backend",
     "start:desktop": "npm start --prefix desktop",

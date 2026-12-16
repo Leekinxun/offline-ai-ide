@@ -68,6 +68,10 @@ export interface WorkbenchModalsProps {
   commandPaletteVisible: boolean;
   commandPaletteMode: CommandPaletteMode;
   fileTree: FileNode[];
+  onQuickOpenFiles?: (
+    query: string,
+    options?: { limit?: number; includeDirectories?: boolean; signal?: AbortSignal }
+  ) => Promise<import("../hooks/useFileSystem").QuickOpenResponse>;
   onCloseCommandPalette: () => void;
   onOpenFile: (path: string) => void;
   onRunPaletteCommand: (command: any) => void;
@@ -128,6 +132,7 @@ export const WorkbenchModals: React.FC<WorkbenchModalsProps> = ({
   commandPaletteVisible,
   commandPaletteMode,
   fileTree,
+  onQuickOpenFiles,
   onCloseCommandPalette,
   onOpenFile,
   onRunPaletteCommand,
@@ -202,6 +207,7 @@ export const WorkbenchModals: React.FC<WorkbenchModalsProps> = ({
         visible={commandPaletteVisible}
         mode={commandPaletteMode}
         tree={fileTree}
+        onQuickOpenFiles={onQuickOpenFiles}
         onClose={onCloseCommandPalette}
         onOpenFile={onOpenFile}
         onRunCommand={onRunPaletteCommand}

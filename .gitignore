@@ -4,6 +4,8 @@ node_modules/
 # Build output
 backend/dist/
 backend/vendor/codex/
+backend/vendor/core/
+core-rs/target/
 frontend/dist/
 desktop/.stage/
 desktop/.stage-cross-*/

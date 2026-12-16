@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { prepareCodexRuntime, verifyCodexRuntime } from "./prepare-codex-runtime.mjs";
+import { assertWin7CompatiblePe } from "../../core-rs/scripts/check-win7-imports.mjs";
 
 const require = createRequire(import.meta.url);
 const { build, Platform, Arch } = require("electron-builder");
@@ -55,6 +56,24 @@ for (const file of ["package.json", "package-lock.json", "bootstrap.cjs"]) {
   fs.copyFileSync(path.join(rootDir, "backend", file), path.join(stageDir, "backend", file));
 }
 if (codexRuntime) fs.cpSync(codexRuntime, path.join(stageDir, "backend/vendor/codex", `win-${targetArch}`), { recursive: true });
+const rustCoreBinName = target.startsWith("win") ? "crownforge-core.exe" : "crownforge-core";
+const rustCoreSourceCandidates = [
+  process.env.CROWNFORGE_CORE_BIN,
+  path.join(rootDir, "backend", "vendor", "core", rustCoreBinName),
+].filter(Boolean);
+const rustCoreSource = rustCoreSourceCandidates.find((candidate) => fs.existsSync(candidate));
+if (!rustCoreSource && !isCross) {
+  run(process.execPath, [path.join(rootDir, "core-rs", "scripts", "build-core.mjs"), target], rootDir);
+}
+const finalRustCoreSource = rustCoreSource || path.join(rootDir, "backend", "vendor", "core", rustCoreBinName);
+if (fs.existsSync(finalRustCoreSource)) {
+  if (target === "win7-x64" && process.env.CROWNFORGE_SKIP_WIN7_PE_CHECK !== "1") {
+    assertWin7CompatiblePe(finalRustCoreSource);
+  }
+  const stagedCoreDir = path.join(stageDir, "backend", "vendor", "core");
+  fs.mkdirSync(stagedCoreDir, { recursive: true });
+  fs.copyFileSync(finalRustCoreSource, path.join(stagedCoreDir, rustCoreBinName));
+}
 npm(["ci", "--omit=dev"], path.join(stageDir, "backend"));
 function ensureVerifiedArchive({ name, url, sha256 }) {
   const cacheDir = path.join(os.tmpdir(), "crownforge-vendor-cache");
@@ -230,7 +249,7 @@ const config = {
   directories: { output: path.join(rootDir, "desktop-dist", target) },
   files: ["main.cjs", "backend.cjs", "preload.cjs", "preferences.cjs", "bridge-policy.cjs", "package.json"],
   extraResources: [
-    { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "vendor/git/**/*", "vendor/python/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
+    { from: path.join(stageDir, "backend"), to: "backend", filter: ["dist/**/*", "vendor/codex/**/*", "vendor/core/**/*", "vendor/git/**/*", "vendor/python/**/*", "bootstrap.cjs", "package.json", "package-lock.json"] },
     { from: path.join(stageDir, "backend", "node_modules"), to: "backend/node_modules", filter: ["**/*", "!**/.bin/**"] },
     { from: path.join(stageDir, "frontend"), to: "frontend" },
     { from: path.join(stageDir, "plugins"), to: "plugins" },
@@ -279,6 +298,10 @@ if (target === "win7-x64") {
     const item = path.join(packageResources, relativePythonFile);
     if (!fs.existsSync(item)) throw new Error(`Windows 7 bundled Python asset is missing: ${item}`);
   }
+}
+if (fs.existsSync(finalRustCoreSource)) {
+  const packagedCore = path.join(packageResources, "backend", "vendor", "core", rustCoreBinName);
+  if (!fs.existsSync(packagedCore)) throw new Error(`Packaged Rust core binary is missing: ${packagedCore}`);
 }
 if (codexRuntime) verifyCodexRuntime(path.join(packageResources, "backend/vendor/codex", `win-${targetArch}`), targetArch);
 for (const name of fs.readdirSync(config.directories.output)) {

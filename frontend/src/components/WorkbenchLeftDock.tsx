@@ -109,6 +109,10 @@ export interface WorkbenchLeftDockProps {
 
   // File tree
   fileTree: FileNode[];
+  expandedDirs: Set<string>;
+  loadingDirs: Set<string>;
+  onToggleExpandDir: (dirPath: string, expanded?: boolean) => Promise<void>;
+  onLoadMoreDir: (dirPath: string, nextCursor: number) => Promise<void>;
   onCreateEntry: (path: string, isDirectory: boolean) => Promise<void>;
   onCopyEntry: (sourcePath: string, targetDirectory: string) => Promise<CopyEntryResult>;
   onMoveEntry: (sourcePath: string, targetDirectory: string) => Promise<MoveEntryResult>;
@@ -190,6 +194,10 @@ export const WorkbenchLeftDock: React.FC<WorkbenchLeftDockProps> = ({
   onLoadConversation,
 
   fileTree,
+  expandedDirs,
+  loadingDirs,
+  onToggleExpandDir,
+  onLoadMoreDir,
   onCreateEntry,
   onCopyEntry,
   onMoveEntry,
@@ -466,6 +474,11 @@ export const WorkbenchLeftDock: React.FC<WorkbenchLeftDockProps> = ({
       ) : (
         <Sidebar
           tree={fileTree}
+          expandedDirs={expandedDirs}
+          loadingDirs={loadingDirs}
+          onToggleExpandDir={onToggleExpandDir}
+          onLoadMoreDir={onLoadMoreDir}
+          onQuickOpenFiles={fs.quickOpenFiles}
           activeFilePath={activeFilePath}
           visible={true}
           onFileSelect={openFile}

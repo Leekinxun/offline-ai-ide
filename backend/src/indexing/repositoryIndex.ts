@@ -12,6 +12,7 @@ import { registerContextIndexAdapter, type ContextIndexStatus } from "../agent/c
 import { indexLanguageFile, LANGUAGE_ADAPTER_VERSIONS } from "./languageAdapters.js";
 import { RepositoryIndexStore } from "./indexStore.js";
 import { resolveRepositoryOwnership } from "./ownershipResolver.js";
+import { rustCoreClient } from "../core/rustCoreClient.js";
 import type {
   GitFileSignal,
   IndexedRepositoryFile,
@@ -34,6 +35,7 @@ export type {
 
 const IS_LEGACY_WINDOWS = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
 const MAX_INDEXED_FILES = IS_LEGACY_WINDOWS ? 20_000 : 250_000;
+const MAX_CACHED_PARTITIONS = IS_LEGACY_WINDOWS ? 1 : 2;
 const MAX_CONTEXT_SNIPPET_LINES = 80;
 const TEST_PATH = /(?:^|\/)(?:__tests__|tests?|spec)(?:\/|$)|(?:^|\/)(?:test_[^/]+|[^/]+\.(?:test|spec))\.[^/]+$/i;
 const QUERY_STOPWORDS = new Set(["a", "an", "and", "as", "at", "by", "change", "definition", "for", "from", "in", "integration", "into", "of", "on", "or", "source", "test", "tests", "the", "through", "to", "unit", "update", "used", "with"]);
@@ -41,6 +43,34 @@ const activeRebuilds = new Map<string, Promise<RepositoryIndexStatus>>();
 const pendingInvalidations = new Map<string, { mutations: Map<string, RepositoryMutation>; timer: NodeJS.Timeout }>();
 const fileCache = new Map<string, { revision: number; files: Map<string, IndexedRepositoryFile> }>();
 const headCache = new Map<string, { value?: string; expiresAt: number }>();
+
+function cachePartitionFiles(partitionId: string, revision: number, files: Map<string, IndexedRepositoryFile>): void {
+  fileCache.delete(partitionId);
+  fileCache.set(partitionId, { revision, files });
+  while (fileCache.size > MAX_CACHED_PARTITIONS) {
+    const oldest = fileCache.keys().next().value;
+    if (!oldest) break;
+    fileCache.delete(oldest);
+  }
+}
+
+export function evictRepositoryIndexCache(workspaceDir?: string): void {
+  if (!workspaceDir) {
+    fileCache.clear();
+    headCache.clear();
+    return;
+  }
+  if (rustCoreClient.isAvailable()) {
+    void rustCoreClient.indexUnload(workspaceDir).catch(() => undefined);
+  }
+  try {
+    const store = new RepositoryIndexStore(workspaceDir);
+    fileCache.delete(store.partitionId);
+    headCache.delete(store.workspaceRoot);
+  } catch {
+    headCache.delete(path.resolve(workspaceDir));
+  }
+}
 
 function digest(value: string | Buffer): string {
   return crypto.createHash("sha256").update(value).digest("hex");
@@ -295,8 +325,15 @@ function publicStatus(store: RepositoryIndexStore, value = store.readMeta()): Re
 
 function indexedFiles(store: RepositoryIndexStore, indexMeta: RepositoryIndexMeta): Map<string, IndexedRepositoryFile> {
   const cached = fileCache.get(store.partitionId);
-  if (cached?.revision === indexMeta.revision) return cached.files;
-  const files = store.readAllFiles(); fileCache.set(store.partitionId, { revision: indexMeta.revision, files }); return files;
+  if (cached?.revision === indexMeta.revision) {
+    // Refresh LRU order.
+    fileCache.delete(store.partitionId);
+    fileCache.set(store.partitionId, cached);
+    return cached.files;
+  }
+  const files = store.readAllFiles();
+  cachePartitionFiles(store.partitionId, indexMeta.revision, files);
+  return files;
 }
 
 export function getRepositoryIndexStatus(workspaceDir: string): RepositoryIndexStatus {
@@ -314,6 +351,28 @@ export function findRepositoryDefinition(
   if (!indexMeta || publicStatus(store, indexMeta).status !== "ready") return null;
   const normalizedSymbol = symbol.trim();
   if (!normalizedSymbol) return null;
+
+  // Fast O(1) indexed SQLite lookup when SQLite WAL index is present (zero full-index RAM load).
+  const sqliteHits = store.findSymbolInSqlite(normalizedSymbol);
+  if (sqliteHits !== null) {
+    const currentDir = currentPath ? path.posix.dirname(currentPath.replace(/\\/g, "/")) : undefined;
+    const scored = sqliteHits
+      .map((hit) => ({
+        ...hit,
+        score: (hit.confidence === "exact" ? 100 : 50)
+          + (currentDir && path.posix.dirname(hit.filePath) === currentDir ? 25 : 0),
+      }))
+      .sort((left, right) => right.score - left.score || left.filePath.localeCompare(right.filePath));
+    for (const match of scored) {
+      try {
+        const live = readAuthorizedWorkspaceFile(store.workspaceRoot, match.filePath);
+        if (digest(live.content) !== match.contentHash) continue;
+        return { path: match.filePath, selection: match.range };
+      } catch { /* stale or unauthorized records are ignored */ }
+    }
+    return null;
+  }
+
   const matches: Array<{ file: IndexedRepositoryFile; symbol: IndexedRepositoryFile["symbols"][number]; score: number }> = [];
   for (const file of indexedFiles(store, indexMeta).values()) {
     for (const indexedSymbol of file.symbols) {
@@ -335,6 +394,22 @@ export function findRepositoryDefinition(
 }
 
 export async function rebuildRepositoryIndex(workspaceDir: string): Promise<RepositoryIndexStatus> {
+  const testDelayMs =
+    process.env.NODE_ENV === "test"
+      ? Math.max(0, Math.min(Number(process.env.CREWFORGE_INDEX_REBUILD_TEST_DELAY_MS || 0) || 0, 5_000))
+      : 0;
+  if (rustCoreClient.isAvailable()) {
+    try {
+      const rustStatus = await rustCoreClient.indexRebuild(
+        workspaceDir,
+        MAX_INDEXED_FILES,
+        testDelayMs > 0 ? testDelayMs : undefined,
+      );
+      if (rustStatus) return rustStatus;
+    } catch {
+      // Fall through to Node fallback on sidecar transport failure.
+    }
+  }
   const store = new RepositoryIndexStore(workspaceDir);
   const existing = activeRebuilds.get(store.partitionId);
   if (existing) return existing;
@@ -361,7 +436,7 @@ export async function rebuildRepositoryIndex(workspaceDir: string): Promise<Repo
         if (buildIgnoreFingerprint !== ignoreFingerprint(store.workspaceRoot)) continue;
         const completed = meta(store, marker, files.size, "ready", undefined, buildIgnoreFingerprint);
         if (!store.replaceAllIfRevision(files, completed, marker.revision)) continue;
-        fileCache.set(store.partitionId, { revision: completed.revision, files });
+        cachePartitionFiles(store.partitionId, completed.revision, files);
         return publicStatus(store, completed);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Repository index rebuild failed";
@@ -376,6 +451,14 @@ export async function rebuildRepositoryIndex(workspaceDir: string): Promise<Repo
 }
 
 export async function invalidateRepositoryIndex(workspaceDir: string, mutations: RepositoryMutation[]): Promise<RepositoryIndexStatus> {
+  if (rustCoreClient.isAvailable()) {
+    try {
+      const rustStatus = await rustCoreClient.indexInvalidate(workspaceDir, mutations);
+      if (rustStatus) return rustStatus;
+    } catch {
+      // Fall through to Node fallback on sidecar transport failure.
+    }
+  }
   const store = new RepositoryIndexStore(workspaceDir);
   if (!store.readMeta()) await rebuildRepositoryIndex(store.workspaceRoot);
   if (mutations.some((mutation) => [".gitignore", ".ignore", ".rgignore"].includes(path.posix.basename(mutation.path)))) {
@@ -447,7 +530,7 @@ export async function invalidateRepositoryIndex(workspaceDir: string, mutations:
   if (policyFingerprint !== ignoreFingerprint(store.workspaceRoot)) return rebuildRepositoryIndex(store.workspaceRoot);
   const updatedMeta = store.updateFiles(changes, (current, fileCount) => meta(store, current, fileCount, "ready", undefined, policyFingerprint));
   const cacheFiles = updatedMeta.revision === currentMeta.revision + 1 ? nextFiles : store.readAllFiles();
-  fileCache.set(store.partitionId, { revision: updatedMeta.revision, files: cacheFiles });
+  cachePartitionFiles(store.partitionId, updatedMeta.revision, cacheFiles);
   return publicStatus(store);
 }
 
@@ -469,6 +552,52 @@ function candidate(file: IndexedRepositoryFile, metaValue: RepositoryIndexMeta, 
 
 export async function retrieveRepositoryContext(options: RetrieveRepositoryContextOptions): Promise<RepositoryContextCandidate[]> {
   options.signal?.throwIfAborted();
+  if (rustCoreClient.isAvailable()) {
+    try {
+      const diagnostics: RepositoryDiagnosticSignal[] =
+        options.diagnostics || getDiagnostics(options.workspaceDir).diagnostics;
+      const rustQuery = await rustCoreClient.indexQuery(
+        {
+          workspaceDir: options.workspaceDir,
+          query: options.query,
+          currentPath: options.currentPath,
+          changedPaths: options.changedPaths,
+          pinnedPaths: options.pinnedPaths,
+          excludedPaths: options.excludedPaths,
+          maxResults: options.maxResults,
+          maxTokens: options.maxTokens,
+          diagnostics,
+          ownership: options.ownership,
+          rebuildIfMissing: true,
+        },
+        options.signal,
+      );
+      if (rustQuery) {
+        let candidates = rustQuery.candidates as RepositoryContextCandidate[];
+        if (options.semantic?.mode === "local" && options.semantic.rerank && candidates.length > 0) {
+          try {
+            const order = await options.semantic.rerank(
+              options.query,
+              candidates.map((entry) => ({ ...entry, content: undefined })),
+            );
+            const positions = new Map(order.map((key, index) => [key, index]));
+            candidates = [...candidates].sort(
+              (left, right) =>
+                (positions.get(left.sourceKey) ?? Number.MAX_SAFE_INTEGER) -
+                  (positions.get(right.sourceKey) ?? Number.MAX_SAFE_INTEGER) ||
+                right.score - left.score,
+            );
+          } catch {
+            // Preserve Rust lexical/graph ranking on local semantic rerank failure.
+          }
+        }
+        return candidates;
+      }
+    } catch (err: any) {
+      if (options.signal?.aborted || err?.name === "AbortError") throw err;
+      // Fall through to Node fallback on sidecar transport failure.
+    }
+  }
   let status = getRepositoryIndexStatus(options.workspaceDir);
   if (status.status !== "ready") status = await rebuildRepositoryIndex(options.workspaceDir);
   if (status.status !== "ready") return [];
@@ -583,7 +712,16 @@ export async function retrieveRepositoryContext(options: RetrieveRepositoryConte
 }
 
 subscribeWorkspaceMutations((event) => {
-  const store = new RepositoryIndexStore(event.workspaceDir);
+  let store: RepositoryIndexStore;
+  try {
+    store = new RepositoryIndexStore(event.workspaceDir);
+  } catch {
+    return;
+  }
+  // Never trigger a cold full-repository index rebuild as a side effect of
+  // writing a single file in an unindexed workspace (prevents synchronous V8
+  // OOM when switching directories or when the model writes files).
+  if (!store.readMeta()) return;
   const pending = pendingInvalidations.get(store.partitionId) || {
     mutations: new Map<string, RepositoryMutation>(),
     timer: setTimeout(() => undefined, 0),
@@ -593,6 +731,7 @@ subscribeWorkspaceMutations((event) => {
   pending.mutations.set(`${mutation.scope || "file"}:${mutation.previousPath || ""}:${event.path}`, mutation);
   pending.timer = setTimeout(() => {
     pendingInvalidations.delete(store.partitionId);
+    if (!store.readMeta()) return;
     void invalidateRepositoryIndex(store.workspaceRoot, [...pending.mutations.values()]).catch(() => undefined);
   }, 25);
   pending.timer.unref?.();

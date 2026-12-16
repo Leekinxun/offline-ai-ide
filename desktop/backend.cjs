@@ -7,6 +7,10 @@ const path = require("node:path");
 
 const tokenHeader = "X-CrownForge-Desktop-Bootstrap";
 
+function isLegacyWindowsRelease(platform = process.platform, release = os.release()) {
+  return platform === "win32" && /^6\.[0-3]\./.test(String(release || ""));
+}
+
 function isBreakpointExitCode(code) {
   return code === 2147483651 || code === -2147483645 || code === 0x80000003;
 }
@@ -100,7 +104,7 @@ function launchBackend({
   v8MaxOldSpaceMb,
 }) {
   const token = randomBytes(32).toString("base64url");
-  const isLegacyWindows = process.platform === "win32" && /^6\.[0-3]\./.test(os.release());
+  const isLegacyWindows = isLegacyWindowsRelease();
   const timeoutMs = typeof startupTimeoutMs === "number" && startupTimeoutMs > 0
     ? startupTimeoutMs
     : (isLegacyWindows ? 90000 : 30000);
@@ -114,6 +118,9 @@ function launchBackend({
     ...(logFilePath ? { CROWNFORGE_STARTUP_LOG: logFilePath } : {}),
     ...(isLegacyWindows && process.env.CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL === undefined
       ? { CROWNFORGE_WINDOWS_WIN7_COMPAT_SHELL: "1" }
+      : {}),
+    ...(isLegacyWindows && process.env.CROWNFORGE_LEGACY_WINDOWS === undefined
+      ? { CROWNFORGE_LEGACY_WINDOWS: "1" }
       : {}),
     NODE_ENV: process.env.NODE_ENV || "production",
     HOST: "127.0.0.1",
@@ -286,4 +293,11 @@ function launchBackend({
   return { token, ready, exited, stop, child };
 }
 
-module.exports = { launchBackend, checkHealth, tokenHeader, isBreakpointExitCode, mergeBundledToolPath };
+module.exports = {
+  launchBackend,
+  checkHealth,
+  tokenHeader,
+  isBreakpointExitCode,
+  isLegacyWindowsRelease,
+  mergeBundledToolPath,
+};
