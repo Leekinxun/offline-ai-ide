@@ -3,6 +3,7 @@ import { WebSocket } from "ws";
 import { config, resolveEffectiveProviderId, resolveModelEndpoint, resolveModelInputCapabilities, resolveModelReasoning, resolveModelSampling } from "../config.js";
 import {
   OpenAIMessage,
+  OpenAIToolCall,
   type OpenAIInputPart,
   AgentMode,
   ToolFileUpdate,
@@ -12,7 +13,7 @@ import {
 } from "./types.js";
 import type { ChatAttachmentRef } from "../chat/attachments.js";
 import type { ResolvedContextReferences } from "../chat/contextReferences.js";
-import { getAllTools, MCP_CONTROL_TOOLS, TOOL_DISPATCH } from "./tools.js";
+import { getAllTools, MCP_CONTROL_TOOLS, TOOL_DISPATCH, type ToolHandler } from "./tools.js";
 import { TodoManager } from "./todoManager.js";
 import { buildSystemPromptBundle } from "./systemPrompt.js";
 import type { UserSession } from "../auth/sessionManager.js";
@@ -36,7 +37,7 @@ import { ProviderRequestError } from "./providerErrors.js";
 import { createPermissionAuthorizer, type PermissionResult } from "./permissionService.js";
 import { ThinkStreamSplitter } from "./thinkStream.js";
 import { processModelTurn } from "./modelProcessor.js";
-import { ToolLoopGuard } from "./toolLoopGuard.js";
+import { ToolLoopGuard, type ToolLoopDecision } from "./toolLoopGuard.js";
 import { requireModelTurnAction } from "./finishReason.js";
 import {
   estimateUsageCostUsd,
@@ -69,27 +70,31 @@ import { planReadOnlyShell } from "./readOnlyShell.js";
 import { contextRequestBudget, fitsContextRequestBudget } from "./contextBudget.js";
 import { estimateModelRequest } from "./modelBudget.js";
 import { truncateHeadTail } from "./outputTruncation.js";
+import { OrderedEventLane } from "./orderedEventLane.js";
+import { resolveToolExecutionMode, scheduleToolCalls } from "./toolScheduler.js";
+import { SteeringQueue } from "./steeringQueue.js";
+import { LlmCallPreemption } from "./llmPreemption.js";
+import { TurnFinalizer } from "./turnFinalizer.js";
+import { ToolCallJournal } from "./toolCallJournal.js";
+import type { ModelResponseDecision } from "./modelResponseDecision.js";
 
-const MAX_PARALLEL_READ_TOOLS = 6;
-const PARALLEL_SAFE_READ_TOOLS = new Set([
-  "read_file",
-  "find_files",
-  "search_files",
-  "list_directory",
-  "memory_read",
-  "skill_load",
-  "read_run_evidence",
-  "task_get",
-  "task_list",
-]);
+const MAX_PARALLEL_TOOL_CALLS = 6;
 
-function isParallelSafeReadTool(name: string, args: Record<string, unknown>): boolean {
-  if (PARALLEL_SAFE_READ_TOOLS.has(name)) return true;
-  if (name === "task") {
-    const agentType = args.agent_type === undefined ? "explore" : String(args.agent_type).trim().toLowerCase();
-    return agentType === "explore";
+export const AGENT_TERMINAL_EMITTED = Symbol.for("crewforge.agentTerminalEmitted");
+
+export function isAgentTerminalEmitted(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && (error as Record<symbol, unknown>)[AGENT_TERMINAL_EMITTED]);
+}
+
+function markAgentTerminalEmitted<T>(error: T): T {
+  if (error && typeof error === "object") {
+    try {
+      Object.defineProperty(error, AGENT_TERMINAL_EMITTED, { value: true, configurable: true });
+    } catch {
+      // Primitive or frozen failures still propagate; the caller may emit a fallback error.
+    }
   }
-  return false;
+  return error;
 }
 
 async function runWithConcurrency<T, R>(
@@ -99,16 +104,25 @@ async function runWithConcurrency<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let cursor = 0;
+  let failed = false;
   const runnerCount = Math.min(Math.max(1, limit), items.length);
-  await Promise.all(
+  const settled = await Promise.allSettled(
     Array.from({ length: runnerCount }, async () => {
       while (true) {
+        if (failed) return;
         const index = cursor++;
         if (index >= items.length) return;
-        results[index] = await worker(items[index], index);
+        try {
+          results[index] = await worker(items[index], index);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
       }
     })
   );
+  const rejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (rejected) throw rejected.reason;
   return results;
 }
 
@@ -149,10 +163,51 @@ function extractThinkTags(text: string): { thinking: string; rest: string } {
 
 function parseToolArgs(argsStr: string): Record<string, unknown> {
   try {
-    return JSON.parse(argsStr);
+    const parsed = JSON.parse(argsStr) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { _raw: argsStr };
+    return parsed as Record<string, unknown>;
   } catch {
     return { _raw: argsStr };
   }
+}
+
+interface PreparedToolCall {
+  toolCall: OpenAIToolCall;
+  args: Record<string, unknown>;
+  loopDecision: ToolLoopDecision;
+  toolStartedAt: number;
+  priorToolCalls: number;
+  executionId: string;
+  readOnlyShellCommand?: string;
+  needsExternalAudit: boolean;
+  mutatesWorkspace: boolean;
+  handler?: ToolHandler;
+  approval: ReturnType<typeof classifyToolApproval>;
+  shouldExecute: boolean;
+  deniedByPolicyOrUser: boolean;
+  result: string;
+  isError: boolean;
+  permission?: PermissionResult;
+  networkExecutionGrant?: import("./networkAccess.js").NetworkExecutionGrant;
+  externalToolAudit?: ExternalToolAudit;
+  journalPrepared: boolean;
+}
+
+interface ExecutedToolCall extends PreparedToolCall {
+  factualToolOutput?: string;
+  fileUpdate?: ToolFileUpdate;
+  processResult?: AgentProcessResult;
+  startedProcessVersions?: Record<string, string>;
+  executionAttempted: boolean;
+  interruptedUnknown?: boolean;
+  journalStarted?: boolean;
+  journalTerminalRecorded?: boolean;
+  journalError?: unknown;
+}
+
+interface FinalizedToolCall {
+  toolCall: OpenAIToolCall;
+  toolMessage: OpenAIMessage;
 }
 
 function normalizedContextPath(value: string): string {
@@ -249,6 +304,13 @@ export async function runAgentLoop(
   const currentAttachmentIds = new Set(control?.attachments?.map((attachment) => attachment.id) || []);
   const runStartedAt = Date.now();
   const runSignal = control?.createAbortSignal();
+  const eventLane = new OrderedEventLane();
+  const steeringQueue = new SteeringQueue<PendingUserTurn>();
+  const llmPreemption = new LlmCallPreemption(runSignal);
+  const toolCallJournal = new ToolCallJournal(session.workspaceDir, {
+    runId: control?.runRecorder?.runId,
+    conversationId: control?.conversationId || control?.runRecorder?.conversationId,
+  });
   const tools = getAllTools({
     readOnly: readOnlyWorkspace,
     mode,
@@ -414,8 +476,31 @@ export async function runAgentLoop(
     contextReferences: control?.contextReferences,
   });
 
-  let pendingTurns: PendingUserTurn[] = consumePendingUserMessages?.() || [];
+  for (const turn of consumePendingUserMessages?.() || []) steeringQueue.enqueue(turn);
   let currentRequestId = requestId;
+  let activeFinalizer: TurnFinalizer | undefined;
+  const createTurnFinalizer = (assistantMessage: PersistedChatMessage): TurnFinalizer => new TurnFinalizer({
+    requestId: currentRequestId,
+    assistantMessage,
+    emitTerminal: async (event) => {
+      await eventLane.drain();
+      emit(event.message);
+      if (event.state === "stopped") {
+        emit({ type: "done", requestId: event.requestId, interrupted: true });
+      }
+    },
+    flushAssistantTurn: (message, finalizedRequestId) =>
+      flushAssistantTurn(message, finalizedRequestId, onAssistantTurnComplete),
+  });
+  const pollSteering = (): boolean => {
+    const pending = consumePendingUserMessages?.() || [];
+    for (const turn of pending) steeringQueue.enqueue(turn);
+    return steeringQueue.hasPending();
+  };
+  const unsubscribeSteering = control?.subscribeSteering?.(() => {
+    pollSteering();
+    if (steeringQueue.hasPending()) llmPreemption.requestPreemption();
+  });
   let compactionCount = 0;
   let lastCompactedAt: number | undefined;
   let lastTranscriptPath: string | undefined;
@@ -830,50 +915,60 @@ export async function runAgentLoop(
     currentAssistantMessage: PersistedChatMessage
   ) => {
     await stopAgentProcesses({ ...toolCtx, requestId: currentRequestId });
-    emit({
-      type: "stopped",
-      requestId: currentRequestId,
-      content: "Stopped by user",
+    if (activeFinalizer) await activeFinalizer.stopped("Stopped by user");
+  };
+
+  const trimUnansweredToolCalls = async (): Promise<void> => {
+    await eventLane.enqueue(async () => {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (message.role !== "assistant" || !message.tool_calls?.length) continue;
+        const answered = new Set(
+          messages.slice(index + 1)
+            .filter((entry): entry is OpenAIMessage & { role: "tool"; tool_call_id: string } =>
+              entry.role === "tool" && typeof entry.tool_call_id === "string"
+            )
+            .map((entry) => entry.tool_call_id)
+        );
+        const kept = message.tool_calls.filter((call) => answered.has(call.id));
+        if (kept.length === message.tool_calls.length) return;
+        if (kept.length) message.tool_calls = kept;
+        else delete message.tool_calls;
+        return;
+      }
     });
-    emit({ type: "done", requestId: currentRequestId, interrupted: true });
-    await flushAssistantTurn(
-      currentAssistantMessage,
-      currentRequestId,
-      onAssistantTurnComplete
-    );
   };
 
   const consumeSteeringTurns = async (
     currentAssistantMessage: PersistedChatMessage
   ): Promise<boolean> => {
-    const steeringTurns = consumePendingUserMessages?.() || [];
-    if (steeringTurns.length === 0) {
+    pollSteering();
+    if (!steeringQueue.hasPending()) {
       return false;
     }
 
-    pendingTurns = [...pendingTurns, ...steeringTurns];
+    await trimUnansweredToolCalls();
+    llmPreemption.consumePreemption();
+    const pendingCount = steeringQueue.length;
     await recordRunEvent({
       kind: "steering",
       label: "Correction queued for the current run",
-      requestId: steeringTurns[0]?.requestId,
-      detail: `${steeringTurns.length} pending instruction(s)`,
+      requestId: currentRequestId,
+      detail: `${pendingCount} pending instruction(s)`,
     });
-    emit({ type: "done", requestId: currentRequestId, interrupted: true });
-    await flushAssistantTurn(
-      currentAssistantMessage,
-      currentRequestId,
-      onAssistantTurnComplete
-    );
-    const nextTurn = pendingTurns.shift();
+    if (activeFinalizer) await activeFinalizer.interrupted();
+    const nextTurn = steeringQueue.drainOne();
     if (!nextTurn) {
       return false;
     }
     currentRequestId = nextTurn.requestId;
+    activeFinalizer = undefined;
     await onUserTurnStart?.(nextTurn);
     appendUserTurn(nextTurn);
     return true;
   };
 
+  try {
   outer: while (true) {
     const currentAssistantMessage: PersistedChatMessage = {
       role: "assistant",
@@ -881,12 +976,13 @@ export async function runAgentLoop(
       timestamp: Date.now(),
     };
     persistedAssistantMessages.push(currentAssistantMessage);
+    activeFinalizer = createTurnFinalizer(currentAssistantMessage);
     let contextOverflowRetries = 0;
 
     for (let i = 0; i < agentProfile.budget.maxSteps; i++) {
       if (ws.readyState !== WebSocket.OPEN) {
         try { await stopAgentProcesses({ ...toolCtx, requestId: currentRequestId }); } catch { /* best-effort cleanup */ }
-        await flushAssistantTurn(currentAssistantMessage, currentRequestId, onAssistantTurnComplete);
+        await activeFinalizer.failed("Agent transport closed before the turn completed");
         return persistedAssistantMessages;
       }
       if (control?.isStopped()) {
@@ -907,9 +1003,8 @@ export async function runAgentLoop(
           ? `Agent duration budget exceeded (${agentProfile.budget.maxDurationMs}ms)`
           : `Agent cost budget exceeded ($${agentProfile.budget.maxCostUsd})`;
         await recordRunEvent({ kind: "error", label: reason, requestId: currentRequestId, isError: true });
-        emit({ type: "error", requestId: currentRequestId, content: reason });
-        await flushAssistantTurn(currentAssistantMessage, currentRequestId, onAssistantTurnComplete);
-        return persistedAssistantMessages;
+        await activeFinalizer.failed(reason);
+        throw new Error(reason);
       }
 
       // Keep the system prompt prefix static across turns to maximize LLM prompt
@@ -1014,6 +1109,8 @@ export async function runAgentLoop(
       // The processor owns capability discovery, bounded provider retries, and stream parsing.
       let streamedContent = "";
       let streamedReasoning = "";
+      const assistantContentCheckpoint = currentAssistantMessage.content;
+      const assistantThinkingCheckpoint = currentAssistantMessage.thinking;
       const streamSplitter = new ThinkStreamSplitter(
         (delta) => {
           streamedContent += delta;
@@ -1027,6 +1124,7 @@ export async function runAgentLoop(
         }
       );
       let processed;
+      let modelController: AbortController | undefined;
       try {
         const executionContract = buildProviderExecutionContract({
           id: `${agentProfile.id}:${mode}:${control?.executionPlan ? "approved-plan" : "direct"}`,
@@ -1042,6 +1140,7 @@ export async function runAgentLoop(
         const configuredReasoning = effectiveProviderId === "openai-responses"
           ? resolveModelReasoning(modelName)
           : undefined;
+        modelController = llmPreemption.startCall();
         processed = await processModelTurn({
           apiUrl: modelEndpoint.apiUrl,
           apiKey: modelEndpoint.apiKey,
@@ -1061,7 +1160,8 @@ export async function runAgentLoop(
           topP: modelSampling.topP,
           frequencyPenalty: modelSampling.frequencyPenalty,
           presencePenalty: modelSampling.presencePenalty,
-          signal: runSignal,
+          signal: modelController.signal,
+          applyResponseDecisions: true,
           hookContext: {
             agentId: agentProfile.id,
             runId: control?.runRecorder?.runId,
@@ -1119,9 +1219,23 @@ export async function runAgentLoop(
           },
         });
         streamSplitter.flush();
+        if (llmPreemption.isPreemptionRequested()) {
+          llmPreemption.consumePreemption();
+          if (await consumeSteeringTurns(currentAssistantMessage)) continue outer;
+          continue;
+        }
       } catch (e: any) {
         streamSplitter.flush();
-        if (control?.isStopped() || e?.name === "AbortError") {
+        if (control?.isStopped() || runSignal?.aborted) {
+          await stopCurrentTurn(currentAssistantMessage);
+          return persistedAssistantMessages;
+        }
+        if (llmPreemption.isPreemptionRequested()) {
+          llmPreemption.consumePreemption();
+          if (await consumeSteeringTurns(currentAssistantMessage)) continue outer;
+          continue;
+        }
+        if (e?.name === "AbortError") {
           await stopCurrentTurn(currentAssistantMessage);
           return persistedAssistantMessages;
         }
@@ -1141,6 +1255,8 @@ export async function runAgentLoop(
           continue;
         }
         throw e;
+      } finally {
+        llmPreemption.finishCall(modelController);
       }
 
       const data = processed.response;
@@ -1203,8 +1319,25 @@ export async function runAgentLoop(
         }
       );
 
+      const responseDecision: ModelResponseDecision | undefined = processed.responseDecision;
+      if (responseDecision?.type === "retry") {
+        currentAssistantMessage.content = assistantContentCheckpoint;
+        if (assistantThinkingCheckpoint === undefined) delete currentAssistantMessage.thinking;
+        else currentAssistantMessage.thinking = assistantThinkingCheckpoint;
+        messages.push({ role: "user", content: `Model response retry requested${responseDecision.reason ? `: ${responseDecision.reason}` : "."}` });
+        continue;
+      }
+      if (responseDecision?.type === "reject") {
+        currentAssistantMessage.content = assistantContentCheckpoint;
+        if (assistantThinkingCheckpoint === undefined) delete currentAssistantMessage.thinking;
+        else currentAssistantMessage.thinking = assistantThinkingCheckpoint;
+        await activeFinalizer.failed(responseDecision.reason || "Model response rejected by policy");
+        throw new Error(responseDecision.reason || "Model response rejected by policy");
+      }
+
       const assistantMsg = choice.message;
       const turnAction = requireModelTurnAction(choice);
+      const followUp = responseDecision?.type === "follow_up" ? responseDecision.text : undefined;
 
       // Push assistant message to history
       messages.push({
@@ -1212,7 +1345,14 @@ export async function runAgentLoop(
         content: assistantMsg.content,
         tool_calls: assistantMsg.tool_calls,
       });
-
+      if (responseDecision?.type === "replace_text") {
+        currentAssistantMessage.content = assistantContentCheckpoint;
+        if (streamedContent && streamedContent !== assistantMsg.content) {
+          const revision = `\n\n[Revised response]\n${assistantMsg.content || ""}`;
+          currentAssistantMessage.content += revision;
+          emit({ type: "token", requestId: currentRequestId, content: revision });
+        }
+      }
       // Check for tool calls
       if (turnAction === "tool_calls") {
         const toolCalls = assistantMsg.tool_calls!;
@@ -1232,94 +1372,109 @@ export async function runAgentLoop(
           }
         }
 
-        // Execute tool calls: batch contiguous non-approval read-only calls in parallel
-        // (bounded concurrency) while keeping mutating/approval calls strictly sequential.
-        const executedToolCalls: typeof toolCalls = [];
         let compressRequested = false;
         let runningToolCallCount = control?.runRecorder?.snapshot().metrics.toolCalls || 0;
         let runningToolErrorCount = control?.runRecorder?.snapshot().metrics.toolErrors || 0;
 
-        const runOneToolCall = async (toolCall: (typeof toolCalls)[number]) => {
+        const finishAudit = async (prepared: PreparedToolCall | undefined) => {
+          const audit = prepared?.externalToolAudit;
+          if (!audit) return;
+          prepared!.externalToolAudit = undefined;
+          await audit.finish();
+        };
+
+        const seenToolCallIds = new Set<string>();
+        const prepareToolCall = async (toolCall: OpenAIToolCall): Promise<PreparedToolCall> => {
           const args = parseToolArgs(toolCall.function.arguments);
           const loopDecision = toolLoopGuard.inspect(toolCall.function.name, args);
           const toolStartedAt = Date.now();
           const priorToolCalls = runningToolCallCount;
           runningToolCallCount += 1;
           const executionId = String(++toolExecutionSequence);
-          await control?.runRecorder?.toolState({
-            toolCallId: toolCall.id,
-            requestId: currentRequestId,
-            name: toolCall.function.name,
-            toolInput: args,
-            status: "pending",
-          });
-          await recordRunEvent(
-            {
-              kind: "tool_call",
-              label: "Tool execution started",
-              requestId: currentRequestId,
-              toolName: toolCall.function.name,
-              ...(toolCall.function.name === "skill_load" && typeof args.name === "string"
-                ? { detail: args.name }
-                : {}),
-            },
-            {
-              toolCalls: runningToolCallCount,
-            }
-          );
-          emit({
-            type: "tool_call",
-            requestId: currentRequestId,
-            toolCallId: toolCall.id,
-            name: toolCall.function.name,
-            input: args,
-          });
-
-          let externalToolAudit: ExternalToolAudit | undefined;
-          try {
-          let result = "";
-          let factualToolOutput: string | undefined;
-          let isError = false;
-          let fileUpdate: ToolFileUpdate | undefined;
-          let processResult: AgentProcessResult | undefined;
-          let startedProcessVersions: Record<string, string> | undefined;
-          let networkExecutionGrant: import("./networkAccess.js").NetworkExecutionGrant | undefined;
-          let permission: PermissionResult | undefined;
-          let executionAttempted = false;
           const readOnlyShellCommand = toolCall.function.name === "bash" && args.allow_network !== true && planReadOnlyShell(args.command)
             ? args.command as string : undefined;
           const needsExternalAudit = readOnlyShellCommand === undefined && hasExternalEffects(toolCall.function.name);
           const mutatesWorkspace = needsExternalAudit || JOURNALED_FILE_TOOL_NAMES.has(toolCall.function.name)
             || toolCall.function.name === "task" || toolCall.function.name === "spawn_teammate";
-          const handler = TOOL_DISPATCH[toolCall.function.name];
-          const approval = classifyToolApproval(toolCall.function.name, args, { workspaceDir: session.workspaceDir });
-          let shouldExecute = true;
-          let deniedByPolicyOrUser = false;
-          if (mutatesWorkspace && toolCall.function.name !== "process_start" && pendingAgentProcesses({ ...toolCtx, requestId: currentRequestId }, true).some((item) => item.session.status === "running")) {
-            result = "Error: A workspace Agent process is still running. Poll or stop it before issuing another workspace mutation tool.";
-            isError = true; shouldExecute = false;
+          const prepared: PreparedToolCall = {
+            toolCall,
+            args,
+            loopDecision,
+            toolStartedAt,
+            priorToolCalls,
+            executionId,
+            readOnlyShellCommand,
+            needsExternalAudit,
+            mutatesWorkspace,
+            handler: TOOL_DISPATCH[toolCall.function.name],
+            approval: classifyToolApproval(toolCall.function.name, args, { workspaceDir: session.workspaceDir }),
+            shouldExecute: true,
+            deniedByPolicyOrUser: false,
+            result: "",
+            isError: false,
+            journalPrepared: false,
+          };
+          if (seenToolCallIds.has(toolCall.id)) {
+            prepared.result = `Error: Duplicate tool call id: ${toolCall.id}`;
+            prepared.isError = true;
+            prepared.shouldExecute = false;
+          } else {
+            seenToolCallIds.add(toolCall.id);
+            try {
+              toolCallJournal.prepare({ requestId: currentRequestId, toolCallId: toolCall.id, name: toolCall.function.name, input: args });
+              prepared.journalPrepared = true;
+            } catch (error) {
+              prepared.result = `Error: Tool call journal unavailable: ${error instanceof Error ? error.message : String(error)}`;
+              prepared.isError = true;
+              prepared.shouldExecute = false;
+            }
           }
-          if (priorToolCalls >= agentProfile.budget.maxToolCalls) {
-            result = `Error: Agent tool-call budget exceeded (${agentProfile.budget.maxToolCalls})`;
-            isError = true;
-            shouldExecute = false;
-          }
-          if (loopDecision.action === "block") {
-            result = `Error: ${loopDecision.message}`;
-            isError = true;
-            shouldExecute = false;
-          }
-          if (shouldExecute && approval.kind === "approval") {
+          await eventLane.enqueue(async () => {
             await control?.runRecorder?.toolState({
               toolCallId: toolCall.id,
               requestId: currentRequestId,
               name: toolCall.function.name,
-              status: "awaiting_permission",
+              toolInput: args,
+              status: "pending",
             });
-            collaborationTrace({ action: "approval_requested", outcome: "requested", runId: control?.runRecorder?.runId, agentId: agentProfile.id, requestId: currentRequestId, toolCallId: toolCall.id, taskId: Number.isSafeInteger(args.task_id) && Number(args.task_id) > 0 ? Number(args.task_id) : undefined, worktreeId: typeof args.worktree_id === "string" ? args.worktree_id : undefined, changeSetId: typeof args.change_set_id === "string" ? args.change_set_id : undefined, toolName: toolCall.function.name, risk: approval.risk });
+            await recordRunEvent({
+              kind: "tool_call",
+              label: "Tool execution started",
+              requestId: currentRequestId,
+              toolName: toolCall.function.name,
+              ...(toolCall.function.name === "skill_load" && typeof args.name === "string" ? { detail: args.name } : {}),
+            }, { toolCalls: runningToolCallCount });
+            emit({ type: "tool_call", requestId: currentRequestId, toolCallId: toolCall.id, name: toolCall.function.name, input: args });
+          });
+
+          if (mutatesWorkspace && toolCall.function.name !== "process_start" && pendingAgentProcesses({ ...toolCtx, requestId: currentRequestId }, true).some((item) => item.session.status === "running")) {
+            prepared.result = "Error: A workspace Agent process is still running. Poll or stop it before issuing another workspace mutation tool.";
+            prepared.isError = true;
+            prepared.shouldExecute = false;
           }
-          if (shouldExecute) {
-            permission = await authorizeTool({
+          if (priorToolCalls >= agentProfile.budget.maxToolCalls) {
+            prepared.result = `Error: Agent tool-call budget exceeded (${agentProfile.budget.maxToolCalls})`;
+            prepared.isError = true;
+            prepared.shouldExecute = false;
+          }
+          if (loopDecision.action === "block") {
+            prepared.result = `Error: ${loopDecision.message}`;
+            prepared.isError = true;
+            prepared.shouldExecute = false;
+          }
+          if (prepared.shouldExecute && prepared.approval.kind === "approval") {
+            await eventLane.enqueue(async () => {
+              await control?.runRecorder?.toolState({
+                toolCallId: toolCall.id,
+                requestId: currentRequestId,
+                name: toolCall.function.name,
+                status: "awaiting_permission",
+              });
+              collaborationTrace({ action: "approval_requested", outcome: "requested", runId: control?.runRecorder?.runId, agentId: agentProfile.id, requestId: currentRequestId, toolCallId: toolCall.id, taskId: Number.isSafeInteger(args.task_id) && Number(args.task_id) > 0 ? Number(args.task_id) : undefined, worktreeId: typeof args.worktree_id === "string" ? args.worktree_id : undefined, changeSetId: typeof args.change_set_id === "string" ? args.change_set_id : undefined, toolName: toolCall.function.name, risk: prepared.approval.kind === "approval" ? prepared.approval.risk : "medium" });
+            });
+          }
+          if (prepared.shouldExecute) {
+            prepared.permission = await authorizeTool({
               requestId: currentRequestId,
               toolCallId: toolCall.id,
               name: toolCall.function.name,
@@ -1327,38 +1482,34 @@ export async function runAgentLoop(
               agentName: "primary",
               workspaceDir: session.workspaceDir,
             });
-            networkExecutionGrant = permission.allowed ? permission.networkExecutionGrant : undefined;
-            if (!permission.allowed || control?.isStopped()) {
-              result = `Error: Tool execution denied: ${permission.reason || "cancelled"}`;
-              isError = true;
-              shouldExecute = false;
-              deniedByPolicyOrUser = true;
+            prepared.networkExecutionGrant = prepared.permission.allowed ? prepared.permission.networkExecutionGrant : undefined;
+            if (!prepared.permission.allowed || control?.isStopped()) {
+              prepared.result = `Error: Tool execution denied: ${prepared.permission.reason || "cancelled"}`;
+              prepared.isError = true;
+              prepared.shouldExecute = false;
+              prepared.deniedByPolicyOrUser = true;
             }
-            if (approval.kind === "approval") collaborationTrace({ action: permission.allowed ? "approval_granted" : "approval_denied", outcome: permission.allowed ? "accepted" : "rejected", decision: permission.allowed ? "allowed" : "denied", runId: control?.runRecorder?.runId, agentId: agentProfile.id, requestId: currentRequestId, toolCallId: toolCall.id, taskId: Number.isSafeInteger(args.task_id) && Number(args.task_id) > 0 ? Number(args.task_id) : undefined, worktreeId: typeof args.worktree_id === "string" ? args.worktree_id : undefined, changeSetId: typeof args.change_set_id === "string" ? args.change_set_id : undefined, toolName: toolCall.function.name });
+            if (prepared.approval.kind === "approval") {
+              collaborationTrace({ action: prepared.permission.allowed ? "approval_granted" : "approval_denied", outcome: prepared.permission.allowed ? "accepted" : "rejected", decision: prepared.permission.allowed ? "allowed" : "denied", runId: control?.runRecorder?.runId, agentId: agentProfile.id, requestId: currentRequestId, toolCallId: toolCall.id, taskId: Number.isSafeInteger(args.task_id) && Number(args.task_id) > 0 ? Number(args.task_id) : undefined, worktreeId: typeof args.worktree_id === "string" ? args.worktree_id : undefined, changeSetId: typeof args.change_set_id === "string" ? args.change_set_id : undefined, toolName: toolCall.function.name });
+            }
           }
-
-          if (shouldExecute) {
-            if (needsExternalAudit) {
-              try {
-                externalToolAudit = await beginExternalToolEffects(session.workspaceDir, {
-                  runId: control?.runRecorder?.runId || currentRequestId,
-                  requestId: currentRequestId, toolCallId: toolCall.id, toolName: toolCall.function.name,
-                });
-              } catch (error) {
-                const detail = error instanceof Error ? error.message : String(error);
-                await control?.runRecorder?.event({
-                  kind: "error",
-                  label: "External tool receipt unavailable",
-                  requestId: currentRequestId,
-                  toolName: toolCall.function.name,
-                  isError: true,
-                  detail,
-                });
-                result = `Error: External tool execution evidence unavailable: ${detail}`;
-                isError = true;
-                shouldExecute = false;
-              }
+          if (prepared.shouldExecute && prepared.needsExternalAudit) {
+            try {
+              prepared.externalToolAudit = await beginExternalToolEffects(session.workspaceDir, {
+                runId: control?.runRecorder?.runId || currentRequestId,
+                requestId: currentRequestId,
+                toolCallId: toolCall.id,
+                toolName: toolCall.function.name,
+              });
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : String(error);
+              await control?.runRecorder?.event({ kind: "error", label: "External tool receipt unavailable", requestId: currentRequestId, toolName: toolCall.function.name, isError: true, detail });
+              prepared.result = `Error: External tool execution evidence unavailable: ${detail}`;
+              prepared.isError = true;
+              prepared.shouldExecute = false;
             }
+          }
+          if (prepared.shouldExecute) {
             try {
               await runAgentHooks("beforeToolExecute", {
                 agentId: agentProfile.id,
@@ -1370,75 +1521,90 @@ export async function runAgentLoop(
                 input: args,
               });
             } catch (error) {
-              result = `Error: ${error instanceof Error ? error.message : String(error)}`;
-              isError = true;
-              shouldExecute = false;
-              deniedByPolicyOrUser = true;
+              prepared.result = `Error: ${error instanceof Error ? error.message : String(error)}`;
+              prepared.isError = true;
+              prepared.shouldExecute = false;
+              prepared.deniedByPolicyOrUser = true;
             }
           }
-
-          if (shouldExecute) {
-            await control?.runRecorder?.toolState({
-              toolCallId: toolCall.id,
-              requestId: currentRequestId,
-              name: toolCall.function.name,
-              status: "running",
-              ...(externalToolAudit ? { rollbackCoverage: "untracked" as const } : {}),
+          if (prepared.shouldExecute) {
+            await eventLane.enqueue(async () => {
+              await control?.runRecorder?.toolState({
+                toolCallId: toolCall.id,
+                requestId: currentRequestId,
+                name: toolCall.function.name,
+                status: "running",
+                ...(prepared.externalToolAudit ? { rollbackCoverage: "untracked" as const } : {}),
+              });
             });
           }
+          return prepared;
+        };
 
-          // Check after every asynchronous preparation step, immediately before
-          // dispatch. Disabling or replacing the grant cannot start this tool.
-          if (shouldExecute && permission?.revalidate) {
+        const recordToolJournalTerminal = (executed: ExecutedToolCall): void => {
+          if (!executed.journalPrepared || executed.journalTerminalRecorded) return;
+          if (executed.deniedByPolicyOrUser) {
+            toolCallJournal.deny({ requestId: currentRequestId, toolCallId: executed.toolCall.id }, executed.result);
+          } else if (executed.interruptedUnknown) {
+            toolCallJournal.markInterruptedUnknown({ requestId: currentRequestId, toolCallId: executed.toolCall.id }, executed.result);
+          } else if (executed.isError) {
+            toolCallJournal.fail({ requestId: currentRequestId, toolCallId: executed.toolCall.id }, executed.result);
+          } else {
+            toolCallJournal.complete({ requestId: currentRequestId, toolCallId: executed.toolCall.id }, executed.result);
+          }
+          executed.journalTerminalRecorded = true;
+        };
+
+        const normalizeToolResult = (executed: ExecutedToolCall): void => {
+          if (executed.result.startsWith("Error:") || executed.result.startsWith("[MCP Error]")) {
+            executed.isError = true;
+            executed.fileUpdate = undefined;
+          }
+        };
+
+        const executePreparedToolCall = async (prepared: PreparedToolCall): Promise<ExecutedToolCall> => {
+          const executed: ExecutedToolCall = { ...prepared, executionAttempted: false };
+          if (!prepared.shouldExecute) return executed;
+          if (prepared.permission?.revalidate) {
             try {
-              permission = permission.revalidate();
-              if (!permission.allowed) {
-                result = `Error: Tool execution denied: ${permission.reason || "permission revoked"}`;
-                isError = true;
-                shouldExecute = false;
-                deniedByPolicyOrUser = true;
+              executed.permission = prepared.permission.revalidate();
+              if (!executed.permission.allowed) {
+                executed.result = `Error: Tool execution denied: ${executed.permission.reason || "permission revoked"}`;
+                executed.isError = true;
+                executed.shouldExecute = false;
+                executed.deniedByPolicyOrUser = true;
               }
             } catch (error) {
-              result = `Error: Tool permission could not be revalidated: ${error instanceof Error ? error.message : String(error)}`;
-              isError = true;
-              shouldExecute = false;
-              deniedByPolicyOrUser = true;
+              executed.result = `Error: Tool permission could not be revalidated: ${error instanceof Error ? error.message : String(error)}`;
+              executed.isError = true;
+              executed.shouldExecute = false;
+              executed.deniedByPolicyOrUser = true;
             }
           }
-
-          if (shouldExecute) executionAttempted = true;
-          if (shouldExecute && toolCall.function.name === "search_lazy_mcp_tools") {
+          if (!executed.shouldExecute) return executed;
+          try {
+            toolCallJournal.start({ requestId: currentRequestId, toolCallId: executed.toolCall.id });
+            executed.journalStarted = true;
+          } catch (error) {
+            executed.result = `Error: Tool call journal unavailable: ${error instanceof Error ? error.message : String(error)}`;
+            executed.isError = true;
+            executed.shouldExecute = false;
+            return executed;
+          }
+          executed.executionAttempted = true;
+          const { toolCall, args } = executed;
+          if (toolCall.function.name === "search_lazy_mcp_tools") {
+            try { executed.result = await mcpClient.searchLazyTools(args.query, args.endpoint_key); }
+            catch (error: any) { executed.result = `Error: ${error.message}`; executed.isError = true; }
+          } else if (toolCall.function.name === "activate_lazy_mcp_tools") {
+            try { executed.result = await mcpClient.activateLazyTools(mcpSelection, args.endpoint_key, args.tool_names); }
+            catch (error: any) { executed.result = `Error: ${error.message}`; executed.isError = true; }
+          } else if (toolCall.function.name.startsWith("mcp_")) {
+            try { executed.result = await mcpClient.callTool(toolCall.function.name, args, runSignal); }
+            catch (error: any) { executed.result = `[MCP Error] ${error.message}`; executed.isError = true; }
+          } else if (executed.handler) {
             try {
-              result = await mcpClient.searchLazyTools(args.query, args.endpoint_key);
-            } catch (e: any) {
-              result = `Error: ${e.message}`;
-              isError = true;
-            }
-          } else if (shouldExecute && toolCall.function.name === "activate_lazy_mcp_tools") {
-            try {
-              result = await mcpClient.activateLazyTools(
-                mcpSelection,
-                args.endpoint_key,
-                args.tool_names
-              );
-            } catch (e: any) {
-              result = `Error: ${e.message}`;
-              isError = true;
-            }
-          } else if (shouldExecute && toolCall.function.name.startsWith("mcp_")) {
-            try {
-              result = await mcpClient.callTool(
-                toolCall.function.name,
-                args,
-                runSignal
-              );
-            } catch (e: any) {
-              result = `[MCP Error] ${e.message}`;
-              isError = true;
-            }
-          } else if (shouldExecute && handler) {
-            try {
-              if (toolCall.function.name === "process_start") startedProcessVersions = validation?.fileVersions(validationChangedFiles()) || validationFileVersions(session.workspaceDir, validationChangedFiles());
+              if (toolCall.function.name === "process_start") executed.startedProcessVersions = validation?.fileVersions(validationChangedFiles()) || validationFileVersions(session.workspaceDir, validationChangedFiles());
               let streamedToolBytes = 0;
               const MAX_LIVE_TOOL_STREAM_CHARS = 65_536;
               const onToolOutput = toolCall.function.name === "bash"
@@ -1447,16 +1613,12 @@ export async function runAgentLoop(
                     const remaining = MAX_LIVE_TOOL_STREAM_CHARS - streamedToolBytes;
                     const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
                     streamedToolBytes += slice.length;
-                    emit({
-                      type: "tool_output",
-                      requestId: currentRequestId,
-                      toolCallId: toolCall.id,
-                      name: toolCall.function.name,
-                      content: slice,
-                    });
+                    void eventLane.enqueue(async () => {
+                      emit({ type: "tool_output", requestId: currentRequestId, toolCallId: toolCall.id, name: toolCall.function.name, content: slice });
+                    }).catch(() => undefined);
                   }
                 : undefined;
-              const execution = await handler(args, {
+              const execution = await executed.handler(args, {
                 ...toolCtx,
                 onToolOutput,
                 delegatedTools: availableTools,
@@ -1475,240 +1637,194 @@ export async function runAgentLoop(
                 },
                 requestId: currentRequestId,
                 toolCallId: toolCall.id,
-                externalToolAudit,
-                // The shell compatibility path is available only after this tool call
-                // has passed the ordinary mode, policy, and approval checks above.
+                externalToolAudit: executed.externalToolAudit,
                 compatibilityShellAuthorized: ["bash", "process_start", "process_input"].includes(toolCall.function.name),
-                readOnlyShellCommand,
-                networkExecutionGrant,
-                ...(control?.runRecorder
-                  ? {
-                      lineage: {
-                        parentRunId: control.runRecorder.runId,
-                        parentConversationId:
-                          control.conversationId || control.runRecorder.conversationId,
-                        parentRequestId: currentRequestId,
-                        parentToolCallId: toolCall.id,
-                      },
-                    }
-                  : {}),
+                readOnlyShellCommand: executed.readOnlyShellCommand,
+                networkExecutionGrant: executed.networkExecutionGrant,
+                ...(control?.runRecorder ? {
+                  lineage: {
+                    parentRunId: control.runRecorder.runId,
+                    parentConversationId: control.conversationId || control.runRecorder.conversationId,
+                    parentRequestId: currentRequestId,
+                    parentToolCallId: toolCall.id,
+                  },
+                } : {}),
               });
-              factualToolOutput = typeof execution === "string" ? execution : execution.output;
+              executed.factualToolOutput = typeof execution === "string" ? execution : execution.output;
               if (typeof execution === "string") {
-                result = execution;
+                executed.result = execution;
               } else {
-                result = execution.output;
-                fileUpdate = execution.fileUpdate;
-                processResult = execution.process;
-                if (toolCall.function.name === "process_start" && processResult) {
-                  externalEffectsUntracked ||= Boolean(externalToolAudit);
-                  externalToolAudit = undefined;
+                executed.result = execution.output;
+                executed.fileUpdate = execution.fileUpdate;
+                executed.processResult = execution.process;
+                if (toolCall.function.name === "process_start" && execution.process) {
+                  externalEffectsUntracked ||= Boolean(executed.externalToolAudit);
+                  executed.externalToolAudit = undefined;
                 }
-                if (processResult) {
-                  if (startedProcessVersions) processStartVersions.set(processResult.session.id, startedProcessVersions);
-                  isError = Boolean(processResult.evidenceError) || (processResult.session.status !== "running" && (processResult.session.status !== "exited" || processResult.session.exitCode !== 0));
+                if (execution.process) {
+                  if (executed.startedProcessVersions) processStartVersions.set(execution.process.session.id, executed.startedProcessVersions);
+                  executed.isError = Boolean(execution.process.evidenceError) || (execution.process.session.status !== "running" && (execution.process.session.status !== "exited" || execution.process.session.exitCode !== 0));
                 }
               }
-            } catch (e: any) {
-              result = `Error: ${e.message}`;
-              isError = true;
+            } catch (error: any) {
+              executed.result = `Error: ${error.message}`;
+              executed.isError = true;
+              if (runSignal?.aborted || control?.isStopped()) executed.interruptedUnknown = true;
             }
-          } else if (shouldExecute) {
-            result = `Unknown tool: ${toolCall.function.name}`;
-            isError = true;
+          } else {
+            executed.result = `Unknown tool: ${toolCall.function.name}`;
+            executed.isError = true;
           }
-          if (loopDecision.action === "warn" && loopDecision.message) {
-            result = `${result}\n\n[Agent loop guard] ${loopDecision.message}`;
+          normalizeToolResult(executed);
+          try {
+            recordToolJournalTerminal(executed);
+          } catch (error) {
+            executed.journalError = error;
           }
-          if (result.startsWith("Error:") || result.startsWith("[MCP Error]")) {
-            isError = true;
-            fileUpdate = undefined;
-          }
-          if (externalToolAudit && executionAttempted) {
-            await externalToolAudit.finish();
-            externalEffectsUntracked = true;
-            result += "\n\n[Command file effects are outside automatic undo. Direct file edits retain their recorded rollback history.]";
-          }
-          if (!isError && toolCall.function.name === "compress") {
-            compressRequested = true;
-          }
-          if (shouldCompletePlanRunAfterTool({
-            mode,
-            toolName: toolCall.function.name,
-            isError,
-          })) {
-            approvedPlanSubmitted = true;
-          }
-          await control?.runRecorder?.recordExecutionFact({ kind: "tool_result", requestId: currentRequestId, toolCallId: toolCall.id, executionId, toolName: toolCall.function.name, output: factualToolOutput ?? result, isError, denied: deniedByPolicyOrUser });
-
-          await runAgentHooks("afterToolExecute", {
-            agentId: agentProfile.id,
-            runId: control?.runRecorder?.runId,
-            conversationId: control?.conversationId,
-            requestId: currentRequestId,
-            toolCallId: toolCall.id,
-            toolName: toolCall.function.name,
-            input: args,
-            output: result,
-            ...(isError ? { error: result } : {}),
-          });
-
-          await control?.runRecorder?.toolState({
-            toolCallId: toolCall.id,
-            requestId: currentRequestId,
-            name: toolCall.function.name,
-            status: deniedByPolicyOrUser ? "denied" : isError ? "failed" : "completed",
-            resultSummary: result.slice(0, 2000),
-            ...(isError ? { error: result.slice(0, 2000) } : {}),
-          });
-
-          if (isError) runningToolErrorCount += 1;
-          await recordRunEvent(
-            {
-              kind: "tool_result",
-              label: isError ? "Tool failed" : "Tool completed",
-              requestId: currentRequestId,
-              toolName: toolCall.function.name,
-              durationMs: Date.now() - toolStartedAt,
-              isError,
-              detail: isError ? result.slice(0, 500) : undefined,
-            },
-            {
-              toolErrors: runningToolErrorCount,
-            }
-          );
-          displayTrace({
-            kind: toolCall.function.name === "bash" ? "validation" : "tool",
-            action: isError ? "Tool failed" : "Tool completed",
-            correlationId: control?.runRecorder?.runId || currentRequestId,
-            runId: control?.runRecorder?.runId,
-            conversationId: control?.conversationId,
-            agentId: agentProfile.id,
-            requestId: currentRequestId,
-            toolCallId: toolCall.id,
-            metadata: { toolName: toolCall.function.name, status: isError ? "failed" : "completed", durationMs: Date.now() - toolStartedAt },
-          });
-
-          const previewResult = truncateHeadTail(result, 5_000);
-          const modelResult = truncateHeadTail(result, 50_000);
-
-          currentAssistantMessage.toolCalls = [
-            ...(currentAssistantMessage.toolCalls || []).filter(
-              (step) => step.toolCallId !== toolCall.id
-            ),
-            {
-              toolCallId: toolCall.id,
-              name: toolCall.function.name,
-              input: args,
-              result: previewResult,
-              isError,
-              fileUpdate,
-            },
-          ];
-
-          emit({
-            type: "tool_result",
-            requestId: currentRequestId,
-            toolCallId: toolCall.id,
-            name: toolCall.function.name,
-            result: previewResult,
-            isError,
-            fileUpdate,
-          });
-          if (!isError && toolCall.function.name === "read_file" && typeof args.path === "string") {
-            readContextPaths.add(normalizedContextPath(args.path));
-          }
-          if (!isError && fileUpdate?.path) {
-            changedContextPaths.add(normalizedContextPath(fileUpdate.path));
-            if (fileUpdate.previousPath) changedContextPaths.add(normalizedContextPath(fileUpdate.previousPath));
-          }
-          if (validation && externalEffectsUntracked && executionAttempted && toolCall.function.name === "read_file"
-            && typeof args.path === "string" && isError && /^Error:.*NUL/.test(result)) {
-            // Retain known damaged artifacts for targeted repair checks. Ordinary
-            // reads do not turn untracked commands into attributed code edits.
-            validation.observeArtifact(args.path);
-          }
-          if (validation && toolCall.function.name === "bash" && typeof args.command === "string") {
-            validation.observeCommand({ command: args.command, toolCallId: toolCall.id, output: result, isError, denied: deniedByPolicyOrUser, changedFiles: validationChangedFiles() });
-          }
-          if (validation && toolCall.function.name === "process_start" && deniedByPolicyOrUser && typeof args.command === "string") {
-            validation.observeCommand({ command: args.command, toolCallId: toolCall.id, output: result, isError: true, denied: true, changedFiles: validationChangedFiles() });
-          }
-          if (processResult) observeProcessCompletion(processResult, toolCall.id);
-
-          return {
-            toolCall,
-            toolMessage: {
-              role: "tool" as const,
-              content: modelResult,
-              tool_call_id: toolCall.id,
-            },
-          };
-          } finally { await externalToolAudit?.finish(); }
+          return executed;
         };
 
-        // Partition toolCalls into contiguous parallel-safe read-only batches vs sequential barriers.
-        const executionGroups: Array<{ parallel: boolean; calls: typeof toolCalls }> = [];
-        for (const tc of toolCalls) {
-          const parsed = parseToolArgs(tc.function.arguments);
-          const canParallel =
-            isParallelSafeReadTool(tc.function.name, parsed) &&
-            classifyToolApproval(tc.function.name, parsed, { workspaceDir: session.workspaceDir }).kind !== "approval";
-          const previousGroup = executionGroups[executionGroups.length - 1];
-          if (canParallel && previousGroup?.parallel) {
-            previousGroup.calls.push(tc);
-          } else {
-            executionGroups.push({ parallel: canParallel, calls: [tc] });
+        const finalizeToolCall = async (prepared: PreparedToolCall): Promise<FinalizedToolCall> => {
+          return await eventLane.enqueue(async () => {
+            const executed = prepared as ExecutedToolCall;
+            const { toolCall, args } = executed;
+            try {
+              if (executed.loopDecision.action === "warn" && executed.loopDecision.message) {
+                executed.result = `${executed.result}\n\n[Agent loop guard] ${executed.loopDecision.message}`;
+              }
+              normalizeToolResult(executed);
+              if (executed.externalToolAudit && executed.executionAttempted) {
+                await finishAudit(executed);
+                externalEffectsUntracked = true;
+                executed.result += "\n\n[Command file effects are outside automatic undo. Direct file edits retain their recorded rollback history.]";
+              }
+              if (!executed.isError && toolCall.function.name === "compress") compressRequested = true;
+              if (shouldCompletePlanRunAfterTool({ mode, toolName: toolCall.function.name, isError: executed.isError })) approvedPlanSubmitted = true;
+              let journalError: unknown = executed.journalError;
+              if (executed.journalPrepared && !executed.journalTerminalRecorded) {
+                try {
+                  recordToolJournalTerminal(executed);
+                  executed.journalError = undefined;
+                  journalError = undefined;
+                } catch (error) {
+                  journalError = error;
+                }
+              }
+              await control?.runRecorder?.recordExecutionFact({ kind: "tool_result", requestId: currentRequestId, toolCallId: toolCall.id, executionId: executed.executionId, toolName: toolCall.function.name, output: executed.factualToolOutput ?? executed.result, isError: executed.isError, denied: executed.deniedByPolicyOrUser });
+              await runAgentHooks("afterToolExecute", {
+                agentId: agentProfile.id,
+                runId: control?.runRecorder?.runId,
+                conversationId: control?.conversationId,
+                requestId: currentRequestId,
+                toolCallId: toolCall.id,
+                toolName: toolCall.function.name,
+                input: args,
+                output: executed.result,
+                ...(executed.isError ? { error: executed.result } : {}),
+              });
+              await control?.runRecorder?.toolState({
+                toolCallId: toolCall.id,
+                requestId: currentRequestId,
+                name: toolCall.function.name,
+                status: executed.deniedByPolicyOrUser ? "denied" : executed.isError ? "failed" : "completed",
+                resultSummary: executed.result.slice(0, 2_000),
+                ...(executed.isError ? { error: executed.result.slice(0, 2_000) } : {}),
+              });
+              if (executed.isError) runningToolErrorCount += 1;
+              await recordRunEvent({
+                kind: "tool_result",
+                label: executed.isError ? "Tool failed" : "Tool completed",
+                requestId: currentRequestId,
+                toolName: toolCall.function.name,
+                durationMs: Date.now() - executed.toolStartedAt,
+                isError: executed.isError,
+                detail: executed.isError ? executed.result.slice(0, 500) : undefined,
+              }, { toolErrors: runningToolErrorCount });
+              displayTrace({
+                kind: toolCall.function.name === "bash" ? "validation" : "tool",
+                action: executed.isError ? "Tool failed" : "Tool completed",
+                correlationId: control?.runRecorder?.runId || currentRequestId,
+                runId: control?.runRecorder?.runId,
+                conversationId: control?.conversationId,
+                agentId: agentProfile.id,
+                requestId: currentRequestId,
+                toolCallId: toolCall.id,
+                metadata: { toolName: toolCall.function.name, status: executed.isError ? "failed" : "completed", durationMs: Date.now() - executed.toolStartedAt },
+              });
+              const previewResult = truncateHeadTail(executed.result, 5_000);
+              const modelResult = truncateHeadTail(executed.result, 50_000);
+              currentAssistantMessage.toolCalls = [
+                ...(currentAssistantMessage.toolCalls || []).filter((step) => step.toolCallId !== toolCall.id),
+                { toolCallId: toolCall.id, name: toolCall.function.name, input: args, result: previewResult, isError: executed.isError, fileUpdate: executed.fileUpdate },
+              ];
+              emit({ type: "tool_result", requestId: currentRequestId, toolCallId: toolCall.id, name: toolCall.function.name, result: previewResult, isError: executed.isError, fileUpdate: executed.fileUpdate });
+              if (!executed.isError && toolCall.function.name === "read_file" && typeof args.path === "string") readContextPaths.add(normalizedContextPath(args.path));
+              if (!executed.isError && executed.fileUpdate?.path) {
+                changedContextPaths.add(normalizedContextPath(executed.fileUpdate.path));
+                if (executed.fileUpdate.previousPath) changedContextPaths.add(normalizedContextPath(executed.fileUpdate.previousPath));
+              }
+              if (validation && externalEffectsUntracked && executed.executionAttempted && toolCall.function.name === "read_file" && typeof args.path === "string" && executed.isError && /^Error:.*NUL/.test(executed.result)) validation.observeArtifact(args.path);
+              if (validation && toolCall.function.name === "bash" && typeof args.command === "string") validation.observeCommand({ command: args.command, toolCallId: toolCall.id, output: executed.result, isError: executed.isError, denied: executed.deniedByPolicyOrUser, changedFiles: validationChangedFiles() });
+              if (validation && toolCall.function.name === "process_start" && executed.deniedByPolicyOrUser && typeof args.command === "string") validation.observeCommand({ command: args.command, toolCallId: toolCall.id, output: executed.result, isError: true, denied: true, changedFiles: validationChangedFiles() });
+              if (executed.processResult) observeProcessCompletion(executed.processResult, toolCall.id);
+              const toolMessage: OpenAIMessage = { role: "tool", content: modelResult, tool_call_id: toolCall.id };
+              messages.push(toolMessage);
+              if (journalError && executed.executionAttempted) throw journalError;
+              return { toolCall, toolMessage };
+            } finally {
+              await finishAudit(executed);
+            }
+          }) as FinalizedToolCall;
+        };
+
+        const runToolCall = async (toolCall: OpenAIToolCall): Promise<FinalizedToolCall> => {
+          let prepared: PreparedToolCall | undefined;
+          try {
+            prepared = await prepareToolCall(toolCall);
+            const executed = await executePreparedToolCall(prepared);
+            return await finalizeToolCall(executed);
+          } finally {
+            await finishAudit(prepared);
           }
-        }
+        };
+
+        const executionGroups = scheduleToolCalls(toolCalls, (toolCall) => {
+          const definition = availableTools.find((tool) => tool.function.name === toolCall.function.name);
+          return resolveToolExecutionMode(definition);
+        });
 
         for (const group of executionGroups) {
           if (control?.isStopped()) {
             await stopCurrentTurn(currentAssistantMessage);
             return persistedAssistantMessages;
           }
-          if (group.parallel && group.calls.length > 1) {
-            const batchResults = await runWithConcurrency(
-              group.calls,
-              MAX_PARALLEL_READ_TOOLS,
-              (tc) => runOneToolCall(tc)
-            );
-            for (const item of batchResults) {
-              executedToolCalls.push(item.toolCall);
-              messages.push(item.toolMessage);
+          if (group.mode === "parallel" && group.calls.length > 1) {
+            const prepared: PreparedToolCall[] = [];
+            try {
+              for (const toolCall of group.calls) prepared.push(await prepareToolCall(toolCall));
+              const executed = await runWithConcurrency(prepared, MAX_PARALLEL_TOOL_CALLS, executePreparedToolCall);
+              for (const item of executed) await finalizeToolCall(item);
+            } finally {
+              for (const item of prepared) await finishAudit(item);
             }
-            const lastMessage = messages[messages.length - executedToolCalls.length - 1];
-            if (lastMessage && lastMessage.role === "assistant") {
-              lastMessage.tool_calls = executedToolCalls;
+          } else {
+            for (const toolCall of group.calls) {
+              if (control?.isStopped()) {
+                await stopCurrentTurn(currentAssistantMessage);
+                return persistedAssistantMessages;
+              }
+              await runToolCall(toolCall);
+              if (approvedPlanSubmitted) break;
             }
-            if (await consumeSteeringTurns(currentAssistantMessage)) {
-              continue outer;
-            }
-            continue;
           }
+          if (approvedPlanSubmitted) break;
+          if (await consumeSteeringTurns(currentAssistantMessage)) continue outer;
+        }
 
-          for (const toolCall of group.calls) {
-            if (control?.isStopped()) {
-              await stopCurrentTurn(currentAssistantMessage);
-              return persistedAssistantMessages;
-            }
-            const item = await runOneToolCall(toolCall);
-            executedToolCalls.push(item.toolCall);
-            messages.push(item.toolMessage);
-            const lastMessage = messages[messages.length - executedToolCalls.length - 1];
-            if (lastMessage && lastMessage.role === "assistant") {
-              lastMessage.tool_calls = executedToolCalls;
-            }
-            if (approvedPlanSubmitted) {
-              break;
-            }
-            if (await consumeSteeringTurns(currentAssistantMessage)) {
-              continue outer;
-            }
-          }
-          if (approvedPlanSubmitted) {
-            break;
-          }
+        if (followUp) {
+          messages.push({ role: "user", content: followUp });
+          if (compressRequested) await compactContextIfNeeded(true);
+          continue;
         }
 
         if (mode === "plan" && approvedPlanSubmitted) {
@@ -1720,12 +1836,7 @@ export async function runAgentLoop(
             content: `${separator}${PLAN_HANDOFF_CONFIRMATION}`,
           });
           await gateCompletion();
-          emit({ type: "done", requestId: currentRequestId });
-          await flushAssistantTurn(
-            currentAssistantMessage,
-            currentRequestId,
-            onAssistantTurnComplete
-          );
+          await activeFinalizer.completed();
           return persistedAssistantMessages;
         }
 
@@ -1734,6 +1845,11 @@ export async function runAgentLoop(
         }
 
         // Continue to next iteration
+        continue;
+      }
+
+      if (followUp) {
+        messages.push({ role: "user", content: followUp });
         continue;
       }
 
@@ -1834,36 +1950,61 @@ export async function runAgentLoop(
           await feedback(`Repository quality gate failed: ${redactSecrets(error.message)}. Repair only the relevant issue within the approved scope, use normal tool approvals, and then verify again.`);
           continue;
         }
-        await flushAssistantTurn(currentAssistantMessage, currentRequestId, onAssistantTurnComplete);
+        await activeFinalizer.failed(redactSecrets(error instanceof Error ? error.message : String(error)));
         throw error;
       }
       if (control?.isStopped() || runSignal?.aborted) {
         await stopCurrentTurn(currentAssistantMessage);
         return persistedAssistantMessages;
       }
-      emit({ type: "done", requestId: currentRequestId });
-      await flushAssistantTurn(
-        currentAssistantMessage,
-        currentRequestId,
-        onAssistantTurnComplete
-      );
+      await activeFinalizer.completed();
 
-      pendingTurns = [...pendingTurns, ...(consumePendingUserMessages?.() || [])];
-      const nextTurn = pendingTurns.shift();
+      pollSteering();
+      llmPreemption.consumePreemption();
+      const nextTurn = steeringQueue.drainOne();
       if (!nextTurn) {
         return persistedAssistantMessages;
       }
 
       currentRequestId = nextTurn.requestId;
+      activeFinalizer = undefined;
       await onUserTurnStart?.(nextTurn);
       appendUserTurn(nextTurn);
       continue outer;
     }
 
+    await activeFinalizer?.failed(`Agent loop exceeded maximum iterations (${agentProfile.budget.maxSteps})`);
     throw new Error(`Agent loop exceeded maximum iterations (${agentProfile.budget.maxSteps})`);
   }
 
   return persistedAssistantMessages;
+  } catch (error) {
+    const reason = redactSecrets(error instanceof Error ? error.message : String(error));
+    if (!activeFinalizer) {
+      const assistantMessage: PersistedChatMessage = {
+        role: "assistant",
+        content: "",
+        timestamp: Date.now(),
+      };
+      persistedAssistantMessages.push(assistantMessage);
+      activeFinalizer = createTurnFinalizer(assistantMessage);
+    }
+    try {
+      if (control?.isStopped() || runSignal?.aborted) {
+        await stopAgentProcesses({ ...toolCtx, requestId: currentRequestId }).catch(() => undefined);
+        await activeFinalizer.stopped("Stopped by user");
+      } else {
+        await activeFinalizer.failed(reason);
+      }
+    } catch (finalizationError) {
+      throw markAgentTerminalEmitted(new AggregateError([error, finalizationError], `Agent turn failed: ${reason}`));
+    }
+    throw markAgentTerminalEmitted(error);
+  } finally {
+    unsubscribeSteering?.();
+    llmPreemption.dispose();
+    await eventLane.drain().catch(() => undefined);
+  }
 }
 
 function boundAttachmentContext(
@@ -1959,6 +2100,9 @@ export interface AgentLoopControl {
   getFullAccessGrant?: () => import("../chat/fullAccess.js").FullAccessGrant | null;
   isStopped: () => boolean;
   createAbortSignal: () => AbortSignal | undefined;
+  /** Non-blocking notification when user steering is available. */
+  subscribeSteering?: (listener: () => void) => () => void;
+  hasPendingSteering?: () => boolean;
   mode?: AgentMode;
   modelName?: string;
   attachments?: ChatAttachmentRef[];

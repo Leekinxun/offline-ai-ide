@@ -2,7 +2,7 @@ import { normalizeExecutionFacts, summarizeExecutionFacts } from "../chat/execut
 import { WebSocket } from "ws";
 import { wsSend } from "../agent/types.js";
 import type { AgentMode } from "../agent/types.js";
-import { runAgentLoop } from "../agent/loop.js";
+import { isAgentTerminalEmitted, runAgentLoop } from "../agent/loop.js";
 import { TaskManager } from "../agent/taskManager.js";
 import { MessageBus } from "../agent/messageBus.js";
 import { TeammateManager } from "../agent/teammateManager.js";
@@ -34,6 +34,7 @@ import {
   RESUME_PROMPT,
 } from "../chat/runHistory.js";
 import { ToolApprovalSession, type ToolApprovalDecision } from "../agent/toolApproval.js";
+import { ToolCallJournal } from "../agent/toolCallJournal.js";
 import { getFullAccessGrant } from "../chat/fullAccess.js";
 import { sessionManager } from "../auth/sessionManager.js";
 import { canWriteActiveWorkspace, getTeamManager, resolveActiveTeam, teamWorkspaceContains } from "../team/sessionBridge.js";
@@ -557,6 +558,10 @@ export function handleChatWs(
           wsSend(ws, { type: "error", content: "Only interrupted runs can be resumed" });
           return;
         }
+        if (resumableRun.status === "running") {
+          wsSend(ws, { type: "error", content: "Run is still active" });
+          return;
+        }
 
         const conversationId = resumableRun.conversationId;
         if (getActiveRunContext(session.workspaceDir, conversationId)) {
@@ -610,6 +615,26 @@ export function handleChatWs(
         followRun(conversationId);
         try {
         await recorder.start();
+        const toolCallJournal = new ToolCallJournal(session.workspaceDir);
+        toolCallJournal.recoverInterrupted({
+          runId: resumableRun.runId,
+          conversationId,
+        });
+        const recoveredToolCalls = toolCallJournal.list({
+          runId: resumableRun.runId,
+          conversationId,
+          state: "interrupted_unknown",
+        });
+        const resumePrompt = recoveredToolCalls.length > 0
+          ? `${RESUME_PROMPT}\n\n## Interrupted tool calls\nThe previous run ended before these tool calls reached a known terminal state. Treat their effects as unknown; do not automatically repeat them until you inspect current state and obtain any required approval.\n${JSON.stringify(recoveredToolCalls.map((entry) => ({
+            requestId: entry.requestId,
+            toolCallId: entry.toolCallId,
+            name: entry.name,
+            input: entry.input,
+            state: entry.state,
+            error: entry.error,
+          })))}`
+          : RESUME_PROMPT;
         await updateConversationState(session.workspaceDir, conversationId, {
           mode: resumeMode,
           status: "running",
@@ -617,7 +642,7 @@ export function handleChatWs(
         });
         await appendConversationMessage(session.workspaceDir, conversationId, {
           role: "user",
-          content: RESUME_PROMPT,
+          content: resumePrompt,
           timestamp: Date.now(),
         });
         requestAccepted = true;
@@ -648,7 +673,7 @@ export function handleChatWs(
           session,
           {
             requestId,
-            message: RESUME_PROMPT,
+            message: resumePrompt,
             conversationId,
             mode: resumeMode,
             modelName: resumeModelName,
@@ -874,6 +899,7 @@ export function handleChatWs(
       const currentRun = getActiveRunContext(session.workspaceDir, conversationId);
       if (currentRun && currentRun !== preparedRun) {
         currentRun.steeringQueue.push(pendingMessage);
+        currentRun.notifySteering();
         if (viewRequest === latestViewRequest) followRun(conversationId);
         wsSend(currentRun.transport, {
           type: "steering",
@@ -1033,6 +1059,7 @@ async function queueRemoteSteering(
       requestId, message, conversationId: run.conversationId,
       mode: current.mode, modelName: current.modelName || config.modelName,
     });
+    run.notifySteering();
     run.emit({ type: "request_accepted", requestId, conversationId: run.conversationId });
     run.emit({ type: "steering", requestId, content: "Correction queued for the current run" });
     return { ok: true, code: "accepted", requestId };
@@ -1104,6 +1131,8 @@ async function processConversationQueue(
         run.stopIfAccessRevoked();
         return controlState.createAbortSignal();
       },
+      subscribeSteering: (listener) => run.subscribeSteering(listener),
+      hasPendingSteering: () => run.hasPendingSteering(),
       mode: initialTurn.mode,
       getExternalReadRoots: () => {
         const current = sessionManager.getSession(session.token, { touch: false });
@@ -1200,11 +1229,13 @@ async function processConversationQueue(
       ...completedFailedSummary,
       qualityGate,
     });
-    wsSend(ws, {
-      type: "error",
-      requestId: initialTurn.requestId,
-      content: failureReason || "Agent run failed",
-    });
+    if (!isAgentTerminalEmitted(error)) {
+      wsSend(ws, {
+        type: "error",
+        requestId: initialTurn.requestId,
+        content: failureReason || "Agent run failed",
+      });
+    }
     return;
   }
 

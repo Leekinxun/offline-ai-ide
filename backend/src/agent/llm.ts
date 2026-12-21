@@ -165,7 +165,10 @@ function buildRequestBody(options: ChatCompletionOptions): Record<string, unknow
     }
   }
   if (options.tools?.length) {
-    body.tools = options.tools;
+    body.tools = options.tools.map((tool) => ({
+      type: tool.type,
+      function: tool.function,
+    }));
   }
 
   return body;
@@ -233,6 +236,7 @@ export async function callChatCompletion(
 export interface ChatCompletionStreamCallbacks {
   onContentDelta?: (delta: string) => void;
   onReasoningDelta?: (delta: string) => void;
+  onToolCallDelta?: (delta: string, index: number) => void;
   streamIdleTimeoutMs?: number;
 }
 
@@ -343,6 +347,7 @@ export async function readChatCompletionResponse(
       if (fragment.function?.name) current.function.name += fragment.function.name;
       if (fragment.function?.arguments) {
         current.function.arguments += fragment.function.arguments;
+        callbacks.onToolCallDelta?.(fragment.function.arguments, index);
       }
       toolCalls.set(index, current);
     }

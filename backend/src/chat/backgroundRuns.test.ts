@@ -9,6 +9,7 @@ import { config } from "../config.js";
 import { MessageBus } from "../agent/messageBus.js";
 import { TaskManager } from "../agent/taskManager.js";
 import { TeammateManager } from "../agent/teammateManager.js";
+import { ToolCallJournal } from "../agent/toolCallJournal.js";
 import type { UserSession } from "../auth/sessionManager.js";
 import { handleChatWs } from "../ws/chat.js";
 import { appendConversationMessage, readConversationMessages } from "./history.js";
@@ -190,6 +191,13 @@ test("real WS resumes runs orphaned by a backend restart with preserved history 
       await appendConversationMessage(workspace, conversationId, { role: "user", content: "Keep the completed work.", timestamp: Date.now() });
       await appendConversationMessage(workspace, conversationId, { role: "user", content: "Correction: preserve the latest scope.", timestamp: Date.now() });
       persistOrphanedRuns(workspace, [{ runId: oldRunId, conversationId, mode: scenario.mode }]);
+      const journal = new ToolCallJournal(workspace);
+      const oldScope = { runId: oldRunId, conversationId };
+      const otherScope = { runId: "concurrent-run", conversationId: "other-conversation" };
+      journal.prepare({ ...oldScope, requestId: "old-request", toolCallId: "old-call", name: "bash", input: { command: "pwd" } });
+      journal.start({ ...oldScope, requestId: "old-request", toolCallId: "old-call" });
+      journal.prepare({ ...otherScope, requestId: "other-request", toolCallId: "other-call", name: "read_file" });
+      journal.start({ ...otherScope, requestId: "other-request", toolCallId: "other-call" });
       assert.equal(JSON.parse(fs.readFileSync(path.join(getRunsDir(workspace), `${oldRunId}.json`), "utf8")).status, "running");
       if (!scenario.byRunId) assert.equal(readRunRecord(workspace, oldRunId).status, "interrupted");
       const original = { models: config.models, profiles: config.agentProfiles, fallbacks: config.modelFallbacks, fetch: globalThis.fetch };
@@ -220,8 +228,14 @@ test("real WS resumes runs orphaned by a backend restart with preserved history 
       const resumed = readRunRecord(workspace, accepted.runId);
       assert.equal(resumed.resumedFromRunId, oldRunId); assert.equal(resumed.conversationId, conversationId);
       assert.equal(resumed.mode, scenario.mode); assert.equal(readRunRecord(workspace, oldRunId).status, "interrupted");
+      assert.equal(journal.list(oldScope)[0]?.state, "interrupted_unknown");
+      assert.equal(journal.list(otherScope)[0]?.state, "running");
+      assert.equal(journal.complete({ ...otherScope, requestId: "other-request", toolCallId: "other-call" }, "still active").state, "completed");
       assert.ok(bodies.length > 0);
       assert.ok(bodies[0].messages.some((message) => message.content.includes("Correction: preserve the latest scope.")));
+      assert.ok(bodies[0].messages.some((message) =>
+        message.content.includes("Interrupted tool calls") && message.content.includes("old-call") && message.content.includes("pwd")
+      ));
       assert.equal(readConversationMessages(workspace, conversationId).filter((message) => message.content === "Keep the completed work.").length, 1);
       if (scenario.mode === "code") {
         assert.equal(resumed.completionEvidence?.outcome, "needs_attention");
@@ -248,6 +262,12 @@ test("real WS restart resume rejects foreign conversations, workspaces, children
     { runId: "missing-plan-run", conversationId, mode: "code", executionPlanId: "missing-plan" },
     { runId: "foreign-plan-run", conversationId, mode: "code", executionPlanId: foreignPlan.id },
   ]);
+  const journal = new ToolCallJournal(workspace);
+  for (const runId of ["parent-run", "planned-run"]) {
+    journal.prepare({ runId, conversationId, requestId: `${runId}-request`, toolCallId: `${runId}-call`, name: "read_file" });
+    journal.start({ runId, conversationId, requestId: `${runId}-request`, toolCallId: `${runId}-call` });
+  }
+  const journalBeforeRejectedResume = fs.readFileSync(journal.filePath, "utf8");
   fs.writeFileSync(path.join(workspace, "scope.ts"), "export const value = 2;\n");
   const initialRunIds = listRunRecords(workspace).map((run) => run.runId).sort();
   const initialHistory = readConversationMessages(workspace, conversationId);
@@ -276,6 +296,39 @@ test("real WS restart resume rejects foreign conversations, workspaces, children
   assert.deepEqual(listRunRecords(workspace).map((run) => run.runId).sort(), initialRunIds);
   assert.deepEqual(readConversationMessages(workspace, conversationId), initialHistory);
   assert.deepEqual(listActiveRuns(workspace), []);
+  assert.equal(fs.readFileSync(journal.filePath, "utf8"), journalBeforeRejectedResume);
+});
+
+test("real WS resume cannot recover tool journal state while the same conversation is active", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "crewforge-active-resume-"));
+  const conversationId = "active-resume-task";
+  const oldRecorder = new AgentRunRecorder(workspace, "old-run", conversationId, "ask");
+  await oldRecorder.start();
+  await oldRecorder.finish("stopped");
+  const journal = new ToolCallJournal(workspace);
+  const oldScope = { runId: "old-run", conversationId };
+  journal.prepare({ ...oldScope, requestId: "old-request", toolCallId: "old-call", name: "read_file" });
+  journal.start({ ...oldScope, requestId: "old-request", toolCallId: "old-call" });
+  const activeRecorder = new AgentRunRecorder(workspace, "active-run", conversationId, "ask");
+  await activeRecorder.start();
+  const run = createActiveRun({
+    session: sessionFor(workspace),
+    recorder: activeRecorder,
+    queueSteering: async () => ({ ok: true, code: "accepted" }),
+  });
+  const server = await socketServer(sessionFor(workspace));
+  t.after(async () => {
+    run.forceStop();
+    run.finish();
+    await server.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+  const client = await server.connect();
+  const cursor = client.frames.length;
+  client.send({ type: "resume", runId: "old-run", conversationId, requestId: "rejected-resume" });
+  await waitUntil(() => client.frames.slice(cursor).some((frame) => frame.type === "error"));
+  assert.match(client.frames.slice(cursor).find((frame) => frame.type === "error").content, /already active/i);
+  assert.equal(journal.list(oldScope)[0]?.state, "running");
 });
 
 test("real WS switching and reconnect recover live text and approvals without stopping background work", async (t) => {

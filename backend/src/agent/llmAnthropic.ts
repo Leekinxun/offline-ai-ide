@@ -398,6 +398,7 @@ export async function readAnthropicMessagesResponse(
         const existing = toolCallsByIndex.get(index);
         if (existing) {
           existing.function.arguments += delta.partial_json;
+          callbacks.onToolCallDelta?.(delta.partial_json, index);
         }
       }
     } else if (eventType === "content_block_stop") {

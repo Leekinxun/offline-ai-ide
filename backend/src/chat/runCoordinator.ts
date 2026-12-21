@@ -242,6 +242,7 @@ export class ActiveChatRun {
   private closed = false;
   private acceptingSteering = true;
   private readonly pendingSteering = new Set<Promise<RunCommandResult>>();
+  private readonly steeringListeners = new Set<() => void>();
   private readonly queueSteering: (session: UserSession, command: Extract<RunCommand, { type: "steer" }>) => Promise<RunCommandResult>;
 
   constructor(input: {
@@ -295,6 +296,21 @@ export class ActiveChatRun {
   async closeSteeringGate(): Promise<void> {
     this.acceptingSteering = false;
     await Promise.allSettled([...this.pendingSteering]);
+  }
+
+  subscribeSteering(listener: () => void): () => void {
+    this.steeringListeners.add(listener);
+    return () => this.steeringListeners.delete(listener);
+  }
+
+  hasPendingSteering(): boolean {
+    return this.steeringQueue.length > 0;
+  }
+
+  notifySteering(): void {
+    for (const listener of this.steeringListeners) {
+      try { listener(); } catch { /* subscriber isolation */ }
+    }
   }
 
   stopIfAccessRevoked(): void {
@@ -414,6 +430,7 @@ export class ActiveChatRun {
     if (this.closed) return;
     this.closed = true;
     this.acceptingSteering = false;
+    this.steeringListeners.clear();
     this.approvals.cancelAll();
     this.controlState.stop();
     void stopAgentProcesses({ workspaceDir: this.workspaceDir, sessionOwner: this.ownerUsername, sessionToken: this.ownerSessionToken, runId: this.runId }).catch(() => { /* The run abort signal also cancels its Agent-owned children. */ });

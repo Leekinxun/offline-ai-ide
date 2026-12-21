@@ -633,7 +633,26 @@ export const TOOL_DISPATCH: Record<string, ToolHandler> = {
 
 // ---- Tool definitions (OpenAI function-calling format) ----
 
-export const CORE_TOOLS: OpenAIToolDef[] = [
+const PARALLEL_TOOL_NAMES = new Set([
+  "read_file",
+  "find_files",
+  "search_files",
+  "list_directory",
+  "memory_read",
+  "skill_load",
+  "read_run_evidence",
+  "task_get",
+  "task_list",
+]);
+
+function withExecutionModes(definitions: OpenAIToolDef[]): OpenAIToolDef[] {
+  return definitions.map((definition) => ({
+    ...definition,
+    executionMode: PARALLEL_TOOL_NAMES.has(definition.function.name) ? "parallel" : "sequential",
+  }));
+}
+
+export const CORE_TOOLS: OpenAIToolDef[] = withExecutionModes([
   { type: "function", function: { name: "process_start", description: "Start an approved long-running workspace command. Network is denied by default. allow_network requires two administrator grants and one-time approval or user-enabled full access for unrestricted egress. Returns immediately with an id; poll until a real final exit status. Other workspace mutation tools are blocked while it runs. Code mode only.", parameters: { type: "object", properties: { command: { type: "string", description: "Command subject to ordinary bash policy and approved-plan scope" }, allow_network: { type: "boolean", default: false, description: "Explicitly request unrestricted network access for this command; main Code Agent only, never approved by Plan or ordinary session reuse. Full access is verified by the server, never enabled by tool arguments." }, timeout_ms: { type: "integer", minimum: 100, maximum: 86400000, description: "Wall timeout, defaults to 10 minutes" } }, required: ["command"] } } },
   { type: "function", function: { name: "process_poll", description: "Read output after cursor and actual process status for a session owned by this run. Running is not success. Poll until exited, failed, cancelled or timed_out before completing.", parameters: { type: "object", properties: { session_id: { type: "string" }, cursor: { type: "integer", minimum: 0 } }, required: ["session_id"] } } },
   { type: "function", function: { name: "process_input", description: "Send explicit input to this run's process. Requires a separate one-time approval or user-enabled full access, plus a command-policy check; an approved plan does not authorize interactive input.", parameters: { type: "object", properties: { session_id: { type: "string" }, text: { type: "string", description: "Input bytes (at most 16 KiB)" }, eof: { type: "boolean", description: "Close standard input after writing" } }, required: ["session_id"] } } },
@@ -941,9 +960,9 @@ export const CORE_TOOLS: OpenAIToolDef[] = [
       },
     },
   },
-];
+]);
 
-export const TASK_TOOLS: OpenAIToolDef[] = [
+export const TASK_TOOLS: OpenAIToolDef[] = withExecutionModes([
   {
     type: "function",
     function: {
@@ -1022,9 +1041,9 @@ export const TASK_TOOLS: OpenAIToolDef[] = [
       },
     },
   },
-];
+]);
 
-export const TEAM_TOOLS: OpenAIToolDef[] = [
+export const TEAM_TOOLS: OpenAIToolDef[] = withExecutionModes([
   {
     type: "function",
     function: {
@@ -1125,9 +1144,9 @@ export const TEAM_TOOLS: OpenAIToolDef[] = [
       },
     },
   },
-];
+]);
 
-export const MCP_CONTROL_TOOLS: OpenAIToolDef[] = [
+export const MCP_CONTROL_TOOLS: OpenAIToolDef[] = withExecutionModes([
   {
     type: "function",
     function: {
@@ -1158,7 +1177,7 @@ export const MCP_CONTROL_TOOLS: OpenAIToolDef[] = [
       },
     },
   },
-];
+]);
 
 const READ_ONLY_TOOL_NAMES = new Set(["compress", "read_run_evidence", "memory_read", "skill_load", "read_file", "find_files", "search_files", "list_directory", "TodoWrite", "ask_user"]);
 

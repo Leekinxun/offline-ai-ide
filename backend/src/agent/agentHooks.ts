@@ -57,6 +57,8 @@ export interface AgentHookOutcome {
   blockCompletion?: boolean;
   reason?: string;
   output?: unknown;
+  /** Structured post-model response control consumed by the agent loop. */
+  modelResponseDecision?: unknown;
 }
 
 export type AgentHookHandler = (context: AgentHookContext) => Promise<void | AgentHookOutcome> | void | AgentHookOutcome;
@@ -138,7 +140,21 @@ export async function runAgentHooks(
   hook: AgentHookName,
   context: AgentHookContext
 ): Promise<Array<{ name: string; error: string }>> {
-  const failures: Array<{ name: string; error: string }> = [];
+  const executions = await runAgentHooksDetailed(hook, context);
+  return executions.flatMap((entry) => entry.error ? [{ name: entry.name, error: entry.error }] : []);
+}
+
+export interface AgentHookExecution {
+  name: string;
+  outcome?: AgentHookOutcome;
+  error?: string;
+}
+
+export async function runAgentHooksDetailed(
+  hook: AgentHookName,
+  context: AgentHookContext
+): Promise<AgentHookExecution[]> {
+  const executions: AgentHookExecution[] = [];
   appendHookTrace(hook, context);
   for (const registration of registrations) {
     const handler = registration.handlers[hook];
@@ -164,18 +180,19 @@ export async function runAgentHooks(
       if (outcome !== undefined && Buffer.byteLength(JSON.stringify(outcome)) > maxOutputBytes) {
         throw new Error("Agent hook output limit exceeded");
       }
+      executions.push({ name: registration.name, ...(outcome !== undefined ? { outcome } : {}) });
       if (outcome?.ok === false || (hook === "repositoryQuality" && outcome?.blockCompletion)) {
         throw new Error(outcome.reason || "Repository quality policy rejected completion");
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      failures.push({ name: registration.name, error: message });
+      executions.push({ name: registration.name, error: message });
       if (registration.critical || registration.failureMode === "closed") {
         throw new Error(`Critical agent hook '${registration.name}' failed during ${hook}: ${message}`);
       }
     }
   }
-  return failures;
+  return executions;
 }
 
 export async function assertRepositoryQuality(

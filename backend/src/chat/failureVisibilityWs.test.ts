@@ -13,6 +13,7 @@ import { handleChatWs } from "../ws/chat.js";
 import { appendConversationMessage, listConversationSummaries } from "./history.js";
 import { listRunSummaries, readRunRecord } from "./runHistory.js";
 import { getActiveRunContext, listActiveRuns } from "./runCoordinator.js";
+import { registerAgentHooks } from "../agent/agentHooks.js";
 
 async function waitUntil(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 15_000;
@@ -106,4 +107,61 @@ test("real WS exposes generic provider failures in final run state and saved sum
   assert.match(finished.failureReason, /401|authentication|auth/i);
   assert.equal(finished.event.detail, finished.failureReason);
   assert.equal(listConversationSummaries(f.workspace)[0].summary?.failureReason, finished.failureReason);
+});
+
+test("real WS records a rejected model response as failed without duplicate terminal errors", async (t) => {
+  const f = await fixture(t);
+  globalThis.fetch = async (input) => {
+    if (String(input).endsWith("/models")) {
+      return Response.json({ data: [{ id: "failure-visibility-fixture", max_output_tokens: 2048 }] });
+    }
+    return Response.json({
+      choices: [{
+        finish_reason: "tool_calls",
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [{
+            id: "rejected-tool",
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: "sample.txt" }) },
+          }],
+        },
+      }],
+    });
+  };
+  const unregister = registerAgentHooks({
+    name: "reject-websocket-model-response",
+    handlers: {
+      afterModelResponse: () => ({ modelResponseDecision: { type: "reject", reason: "blocked by test policy" } }),
+    },
+  });
+  t.after(unregister);
+  const client = await f.connect();
+  client.send({ conversationId: "visibility-task", requestId: "rejected-request", message: "Inspect the sample", mode: "code", modelName: "failure-visibility-fixture" });
+  await waitUntil(() => client.frames.some((frame) => frame.type === "run_state" && frame.status === "failed"));
+  await waitUntil(() => !listActiveRuns(f.workspace).length);
+  const failed = client.frames.find((frame) => frame.type === "run_state" && frame.status === "failed");
+  assert.equal(failed.failureReason, "blocked by test policy");
+  assert.equal(client.frames.filter((frame) => frame.type === "error").length, 1);
+  assert.equal(client.frames.some((frame) => frame.type === "tool_call"), false);
+  assert.equal(readRunRecord(f.workspace, failed.runId).status, "failed");
+});
+
+test("real WS records budget exhaustion as failed rather than completed", async (t) => {
+  const f = await fixture(t);
+  config.agentProfiles = { code: { budget: { maxDurationMs: 0 } } };
+  globalThis.fetch = async (input) => {
+    if (String(input).endsWith("/models")) {
+      return Response.json({ data: [{ id: "failure-visibility-fixture", max_output_tokens: 2048 }] });
+    }
+    return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "done" } }] });
+  };
+  const client = await f.connect();
+  client.send({ conversationId: "visibility-task", requestId: "budget-request", message: "Inspect the sample", mode: "code", modelName: "failure-visibility-fixture" });
+  await waitUntil(() => client.frames.some((frame) => frame.type === "run_state" && frame.status === "failed"));
+  await waitUntil(() => !listActiveRuns(f.workspace).length);
+  const failed = client.frames.find((frame) => frame.type === "run_state" && frame.status === "failed");
+  assert.match(failed.failureReason, /duration budget exceeded/i);
+  assert.equal(readRunRecord(f.workspace, failed.runId).status, "failed");
 });

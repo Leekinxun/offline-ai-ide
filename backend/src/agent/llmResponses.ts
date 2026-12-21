@@ -359,6 +359,7 @@ export async function readOpenAIResponsesResponse(
       };
       if (typeof payload.delta === "string") {
         existing.function.arguments += payload.delta;
+        callbacks.onToolCallDelta?.(payload.delta, outputIndex);
       }
       toolCallsByIndex.set(outputIndex, existing);
     } else if (eventType === "response.function_call_arguments.done") {

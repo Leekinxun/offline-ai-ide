@@ -24,6 +24,8 @@ export interface OpenAIToolCall {
   };
 }
 
+export type ToolExecutionMode = "parallel" | "sequential";
+
 export interface OpenAIToolDef {
   type: "function";
   function: {
@@ -31,6 +33,8 @@ export interface OpenAIToolDef {
     description: string;
     parameters: Record<string, unknown>;
   };
+  /** Host-only scheduling metadata. It must not be sent to model providers. */
+  executionMode?: ToolExecutionMode;
 }
 
 export interface OpenAIChoice {
