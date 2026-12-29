@@ -152,6 +152,7 @@ authRouter.get("/me", (req, res) => {
     isolated: session.isolated,
     desktop: process.env.CREWFORGE_DESKTOP === "1",
     token: session.token,
+    ...(session.remoteWorkspace ? { remoteWorkspace: session.remoteWorkspace } : {}),
   });
 });
 

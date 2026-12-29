@@ -311,6 +311,7 @@ export type WsServerMessage = (
 
 export interface ToolContext {
   workspaceDir: string;
+  remoteWorkspace?: import("../remote/types.js").RemoteWorkspaceTarget;
   vllmApiUrl: string;
   vllmApiKey: string;
   modelName: string;

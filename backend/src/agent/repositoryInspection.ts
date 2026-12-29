@@ -3,6 +3,9 @@ import path from "node:path";
 import { safePath } from "../utils/safePath.js";
 import { searchWorkspace } from "../files/workspaceSearch.js";
 import { rustCoreClient } from "../core/rustCoreClient.js";
+import { remoteListDir, remoteQuickOpen, remoteSearchContent } from "../remote/sftpFileProvider.js";
+import type { RemoteWorkspaceTarget } from "../remote/types.js";
+import { redactSecrets } from "./secretRedaction.js";
 import {
   evaluateContextPath,
   readAuthorizedWorkspaceFile,
@@ -171,13 +174,34 @@ function encodeBoundedJson(value: unknown): string {
 async function findFiles(
   args: Record<string, unknown>,
   workspaceDir: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  remoteWorkspace?: RemoteWorkspaceTarget,
 ): Promise<string> {
   const pattern = typeof args.pattern === "string" ? args.pattern.trim() : "";
   if (!pattern) throw new Error("find_files requires a non-empty pattern");
   const scope = normalizeToolPath(args.path);
-  const fullScope = ensureDirectory(workspaceDir, scope);
   const maxResults = limit(args.max_results);
+
+  if (remoteWorkspace) {
+    const matcher = globToRegExp(pattern);
+    const listed = await remoteQuickOpen(remoteWorkspace, "", 4000);
+    const results: string[] = [];
+    let truncated = listed.truncated;
+    for (const item of listed.entries) {
+      throwIfAborted(signal);
+      if (scope !== "." && item.path !== scope && !item.path.startsWith(`${scope}/`)) continue;
+      if (!evaluateContextPath(item.path).allowed) continue;
+      if (!matcher.test(item.path)) continue;
+      if (results.length >= maxResults) {
+        truncated = true;
+        break;
+      }
+      results.push(item.path);
+    }
+    return encodeBoundedJson({ results, truncated });
+  }
+
+  const fullScope = ensureDirectory(workspaceDir, scope);
 
   try {
     const rustFound = await rustCoreClient.findFiles(
@@ -233,13 +257,33 @@ async function findFiles(
 async function searchFiles(
   args: Record<string, unknown>,
   workspaceDir: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  remoteWorkspace?: RemoteWorkspaceTarget,
 ): Promise<string> {
   const query = typeof args.query === "string" ? args.query : "";
   if (!query.trim()) throw new Error("search_files requires a non-empty query");
   const scope = normalizeToolPath(args.path);
-  ensureDirectory(workspaceDir, scope);
   const maxResults = limit(args.max_results);
+
+  if (remoteWorkspace) {
+    const response = await remoteSearchContent(remoteWorkspace, {
+      query,
+      scopePath: scope === "." ? undefined : scope,
+      isRegex: args.regex === true,
+      maxResults,
+      signal,
+    });
+    const results = response.results
+      .filter((item) => evaluateContextPath(item.path).allowed)
+      .slice(0, maxResults)
+      .map((item) => ({ ...item, content: redactSecrets(item.content) }));
+    return encodeBoundedJson({
+      results,
+      truncated: response.truncated || results.length >= maxResults,
+    });
+  }
+
+  ensureDirectory(workspaceDir, scope);
   const response = await searchWorkspace({
     workspaceDir,
     query,
@@ -260,11 +304,31 @@ async function searchFiles(
 async function listDirectory(
   args: Record<string, unknown>,
   workspaceDir: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  remoteWorkspace?: RemoteWorkspaceTarget,
 ): Promise<string> {
   const scope = normalizeToolPath(args.path);
-  const fullScope = ensureDirectory(workspaceDir, scope);
   const maxResults = limit(args.max_results);
+
+  if (remoteWorkspace) {
+    throwIfAborted(signal);
+    const listed = await remoteListDir(remoteWorkspace, scope === "." ? "" : scope, {
+      limit: maxResults,
+      includeHidden: false,
+    });
+    const entries: DirectoryEntry[] = [];
+    for (const item of listed.entries) {
+      if (!evaluateContextPath(item.path).allowed) continue;
+      entries.push({
+        path: item.path,
+        type: item.type,
+        ...(item.type === "file" && item.size !== undefined ? { size: item.size } : {}),
+      });
+    }
+    return encodeBoundedJson({ entries, truncated: listed.truncated });
+  }
+
+  const fullScope = ensureDirectory(workspaceDir, scope);
   const entries: DirectoryEntry[] = [];
   let truncated = false;
 
@@ -294,12 +358,13 @@ export async function executeRepositoryInspectionTool(
   name: string,
   args: Record<string, unknown>,
   workspaceDir: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  remoteWorkspace?: RemoteWorkspaceTarget,
 ): Promise<string> {
   try {
-    if (name === "find_files") return await findFiles(args, workspaceDir, signal);
-    if (name === "search_files") return await searchFiles(args, workspaceDir, signal);
-    if (name === "list_directory") return await listDirectory(args, workspaceDir, signal);
+    if (name === "find_files") return await findFiles(args, workspaceDir, signal, remoteWorkspace);
+    if (name === "search_files") return await searchFiles(args, workspaceDir, signal, remoteWorkspace);
+    if (name === "list_directory") return await listDirectory(args, workspaceDir, signal, remoteWorkspace);
     return `Error: Unknown repository inspection tool: ${name}`;
   } catch (error) {
     return `Error: ${error instanceof Error ? error.message : String(error)}`;

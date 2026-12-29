@@ -6,6 +6,7 @@ import path from "path";
 import fs from "fs";
 import { config } from "./config.js";
 import { filesRouter } from "./routes/files.js";
+import { sshRouter } from "./routes/ssh.js";
 import { authRouter } from "./routes/auth.js";
 import { mobilePairingRouter } from "./routes/mobilePairing.js";
 import { mobileDataRouter } from "./routes/mobileData.js";
@@ -46,6 +47,7 @@ import { evictRepositoryIndexCache } from "./indexing/repositoryIndex.js";
 import { evictTypeScriptLanguageService } from "./utils/typescriptLanguageService.js";
 import { subscribeWorkspaceMutations } from "./files/mutationRegistry.js";
 import { rustCoreClient } from "./core/rustCoreClient.js";
+import { sshConnectionPool } from "./remote/sshConnectionPool.js";
 
 import { initializeDesktopBootstrapCredential } from "./auth/desktopBootstrapCredential.js";
 
@@ -68,6 +70,7 @@ app.use("/api/plugins", pluginsRouter);
 
 // Protected API routes
 app.use("/api/files", authMiddleware, filesRouter);
+app.use("/api/ssh", authMiddleware, sshRouter);
 app.use("/api/admin", authMiddleware, adminRouter);
 app.use("/api/chat", authMiddleware, chatRouter);
 app.use("/api/questions", authMiddleware, agentQuestionsRouter);
@@ -182,6 +185,7 @@ subscribeWorkspaceMutations((event) => {
   }
 });
 subscribeTeamAccessChanges(() => recheckTerminalSessions());
+sshConnectionPool.onDisconnect(() => recheckTerminalSessions());
 
 server.on("connection", (socket) => {
   connections.add(socket);
@@ -253,9 +257,19 @@ wss.on("connection", (ws: WebSocket, req: any, session: UserSession) => {
   sockets.add(ws);
   desktopSockets.set(session.token, sockets);
   const originalWorkspace = session.workspaceDir;
+  const originalRemoteKey = session.remoteWorkspace
+    ? `${session.remoteWorkspace.connectionId}:${session.remoteWorkspace.remotePath}`
+    : "";
   const originalTeamId = resolveActiveTeam(session)?.id || null;
   const validate = setInterval(() => {
-    if (sessionManager.getSession(session.token, { touch: false }) !== session || session.workspaceDir !== originalWorkspace) {
+    const currentRemoteKey = session.remoteWorkspace
+      ? `${session.remoteWorkspace.connectionId}:${session.remoteWorkspace.remotePath}`
+      : "";
+    if (
+      sessionManager.getSession(session.token, { touch: false }) !== session ||
+      session.workspaceDir !== originalWorkspace ||
+      currentRemoteKey !== originalRemoteKey
+    ) {
       ws.close(1008, "Session or workspace changed");
       return;
     }
@@ -322,6 +336,7 @@ const shutdown = () => {
   shutdownPreviews();
   shutdownProcessSessions();
   shutdownFileWatchStreams();
+  sshConnectionPool.disconnectAll();
   void rustCoreClient.shutdown().catch(() => undefined);
   wss.clients.forEach((client) => client.terminate());
   server.close(() => process.exit(0));

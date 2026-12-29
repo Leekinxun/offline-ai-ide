@@ -73,6 +73,10 @@ if (fs.existsSync(finalRustCoreSource)) {
   const stagedCoreDir = path.join(stageDir, "backend", "vendor", "core");
   fs.mkdirSync(stagedCoreDir, { recursive: true });
   fs.copyFileSync(finalRustCoreSource, path.join(stagedCoreDir, rustCoreBinName));
+  const remoteCoreDir = path.join(rootDir, "backend", "vendor", "core", "remote");
+  if (fs.existsSync(remoteCoreDir)) {
+    fs.cpSync(remoteCoreDir, path.join(stagedCoreDir, "remote"), { recursive: true });
+  }
 }
 npm(["ci", "--omit=dev"], path.join(stageDir, "backend"));
 function ensureVerifiedArchive({ name, url, sha256 }) {
@@ -225,6 +229,10 @@ if (target.startsWith("win")) {
     }
   }
   if (target === "win7-x64") {
+    // Strip optional native bindings from ssh2/cpu-features so Win7 Electron 22 (Node 16)
+    // always runs pure-JS SSH2 + built-in OpenSSL without any native addon load risk.
+    fs.rmSync(path.join(stageDir, "backend", "node_modules", "cpu-features"), { recursive: true, force: true });
+    fs.rmSync(path.join(stageDir, "backend", "node_modules", "ssh2", "lib", "protocol", "crypto", "build"), { recursive: true, force: true });
     fs.rmSync(path.join(ptyRoot, "third_party"), { recursive: true, force: true });
     fs.rmSync(path.join(winPrebuildDir, "conpty"), { recursive: true, force: true });
     for (const entry of fs.existsSync(winPrebuildDir) ? fs.readdirSync(winPrebuildDir) : []) {
@@ -259,7 +267,17 @@ const config = {
     : "CrownForge-${version}-${os}-${arch}.${ext}",
   mac: { category: "public.app-category.developer-tools", icon: path.join(desktopDir, "assets", "icon.icns"), identity: null },
   win: { executableName: "CrownForge", icon: path.join(desktopDir, "assets", "icon.ico") },
-  nsis: { oneClick: false, allowToChangeInstallationDirectory: true },
+  nsis: {
+    oneClick: false,
+    perMachine: false,
+    allowElevation: true,
+    allowToChangeInstallationDirectory: true,
+    deleteAppDataOnUninstall: false,
+    createDesktopShortcut: true,
+    createStartMenuShortcut: true,
+    shortcutName: "CrownForge",
+    include: path.join(desktopDir, "build", "installer.nsh"),
+  },
 };
 await build({
   projectDir: desktopDir,

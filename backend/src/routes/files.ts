@@ -35,6 +35,24 @@ import {
   WorkspaceSearchError,
 } from "../files/workspaceSearch.js";
 import { rustCoreClient, RustCoreError } from "../core/rustCoreClient.js";
+import {
+  remoteCopyEntry,
+  remoteCreateEntry,
+  remoteDeleteEntry,
+  remoteListDir,
+  remoteMoveEntry,
+  remoteMutationBus,
+  remoteQuickOpen,
+  remoteReadFile,
+  remoteReadGitDiff,
+  remoteReadGitStatus,
+  remoteRenameEntry,
+  remoteSearchContent,
+  remoteStatBatch,
+  remoteWriteFile,
+} from "../remote/sftpFileProvider.js";
+import { sshConnectionPool } from "../remote/sshConnectionPool.js";
+import { RemoteSshError, type RemoteWorkspaceTarget } from "../remote/types.js";
 
 export const filesRouter = Router();
 
@@ -132,6 +150,24 @@ function createUploadMiddleware() {
 
 function getWorkspace(req: Request): string {
   return ((req as any).userSession as UserSession).workspaceDir;
+}
+
+function getRemoteWorkspace(req: Request): RemoteWorkspaceTarget | undefined {
+  return ((req as any).userSession as UserSession)?.remoteWorkspace;
+}
+
+function sendRemoteSshError(res: any, error: unknown): void {
+  if (error instanceof RemoteSshError) {
+    res.status(error.status).json({
+      detail: error.message,
+      code: error.code,
+      ...(error.size !== undefined ? { size: error.size } : {}),
+      ...(error.maxBytes !== undefined ? { maxBytes: error.maxBytes } : {}),
+    });
+    return;
+  }
+  const message = error instanceof Error ? error.message : "Remote SSH file operation failed";
+  res.status(500).json({ detail: message, code: "REMOTE_SSH_ERROR" });
 }
 
 function sameWorkspace(left: string, right: string): boolean {
@@ -504,7 +540,15 @@ function quickOpenNodeFallback(
 }
 
 // GET /core-status
-filesRouter.get("/core-status", async (_req, res) => {
+filesRouter.get("/core-status", async (req, res) => {
+  const remote = getRemoteWorkspace(req);
+  if (remote) {
+    return res.json({
+      mode: remote.accelerated ? "remote-rust-core" : "remote-ssh-sftp",
+      connected: sshConnectionPool.isConnected(remote.connectionId),
+      remote,
+    });
+  }
   try {
     const health = await rustCoreClient.health();
     return res.json({
@@ -518,12 +562,21 @@ filesRouter.get("/core-status", async (_req, res) => {
 
 // GET /children?path=&cursor=&limit=  (VS Code style single-level lazy listing)
 filesRouter.get("/children", async (req, res) => {
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
   const relPath = typeof req.query.path === "string" ? req.query.path : "";
   const cursorRaw = Number(req.query.cursor ?? 0);
   const cursor = Number.isFinite(cursorRaw) && cursorRaw > 0 ? Math.floor(cursorRaw) : 0;
   const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
   const limit = limitRaw !== undefined && Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : undefined;
+
+  if (remote) {
+    try {
+      return res.json(await remoteListDir(remote, relPath, { cursor, limit, includeHidden: false }));
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
 
   try { fs.mkdirSync(workspaceDir, { recursive: true }); } catch { /* ignore */ }
   if (!fs.existsSync(workspaceDir)) {
@@ -559,11 +612,20 @@ filesRouter.get("/children", async (req, res) => {
 
 // GET /quick-open?q=&limit=&includeDirectories=
 filesRouter.get("/quick-open", async (req, res) => {
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
   const query = typeof req.query.q === "string" ? req.query.q.slice(0, 300) : "";
   const limitRaw = Number(req.query.limit ?? 50);
   const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.floor(limitRaw))) : 50;
   const includeDirectories = req.query.includeDirectories === "true" || req.query.includeDirectories === "1";
+
+  if (remote) {
+    try {
+      return res.json(await remoteQuickOpen(remote, query, limit));
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
 
   if (!fs.existsSync(workspaceDir)) {
     return res.json({ entries: [], truncated: false });
@@ -594,12 +656,23 @@ filesRouter.get("/quick-open", async (req, res) => {
 
 // POST /stat-batch  { paths: string[] }
 filesRouter.post("/stat-batch", async (req, res) => {
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
   const rawPaths = Array.isArray(req.body?.paths)
     ? req.body.paths.filter((item: unknown): item is string => typeof item === "string").slice(0, 500)
     : [];
 
-  if (rawPaths.length === 0 || !fs.existsSync(workspaceDir)) {
+  if (rawPaths.length === 0) {
+    return res.json({ entries: [] });
+  }
+  if (remote) {
+    try {
+      return res.json(await remoteStatBatch(remote, rawPaths));
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
+  if (!fs.existsSync(workspaceDir)) {
     return res.json({ entries: [] });
   }
 
@@ -648,6 +721,10 @@ filesRouter.get("/tree", (req, res) => {
 // Uses fixed git arguments so the UI can inspect repository state without
 // exposing a general-purpose command execution endpoint.
 filesRouter.get("/git-status", async (req, res) => {
+  const remote = getRemoteWorkspace(req);
+  if (remote) {
+    return res.json(await remoteReadGitStatus(remote));
+  }
   const workspaceDir = getWorkspace(req);
   try {
     return res.json(await readGitStatusAsync(workspaceDir));
@@ -665,9 +742,18 @@ filesRouter.get("/git-status", async (req, res) => {
 });
 
 // GET /git-diff?path=relative/file
-filesRouter.get("/git-diff", (req, res) => {
+filesRouter.get("/git-diff", async (req, res) => {
   const relPath = typeof req.query.path === "string" ? req.query.path.trim() : "";
   if (!relPath) return res.status(400).json({ detail: "path required" });
+
+  const remote = getRemoteWorkspace(req);
+  if (remote) {
+    try {
+      return res.json(await remoteReadGitDiff(remote, relPath));
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
 
   const workspaceDir = getWorkspace(req);
   try {
@@ -717,6 +803,33 @@ filesRouter.get("/git-diff", (req, res) => {
 filesRouter.get("/search", async (req, res) => {
   const query = typeof req.query.query === "string" ? req.query.query.trim() : "";
   if (!query) return res.json({ results: [] });
+
+  const remote = getRemoteWorkspace(req);
+  if (remote) {
+    const controller = new AbortController();
+    const abortSearch = () => controller.abort();
+    req.once("aborted", abortSearch);
+    res.once("close", abortSearch);
+    try {
+      const response = await remoteSearchContent(remote, {
+        query,
+        scopePath: typeof req.query.scopePath === "string" ? req.query.scopePath.trim() : undefined,
+        isRegex: req.query.isRegex === "true",
+        matchCase: req.query.matchCase === "true",
+        wholeWord: req.query.wholeWord === "true",
+        maxResults: 500,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) return res.json(response);
+      return;
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      return sendRemoteSshError(res, err);
+    } finally {
+      req.off("aborted", abortSearch);
+      res.off("close", abortSearch);
+    }
+  }
 
   const workspaceDir = getWorkspace(req);
   const requestedScope =
@@ -772,6 +885,7 @@ filesRouter.get("/search", async (req, res) => {
 
 // GET /changes?since=timestamp&sinceSeq=seq
 filesRouter.get("/changes", async (req, res) => {
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
   const since = getTimestamp(req.query.since);
   const sinceSeqRaw = req.query.sinceSeq !== undefined ? Number(req.query.sinceSeq) : undefined;
@@ -779,6 +893,21 @@ filesRouter.get("/changes", async (req, res) => {
 
   if (since === null && !hasSinceSeq) {
     return res.status(400).json({ detail: "since or sinceSeq required" });
+  }
+
+  if (remote) {
+    const latestSeq = remoteMutationBus.currentSeq(remote);
+    const connected = sshConnectionPool.isConnected(remote.connectionId);
+    return res.json({
+      changed: hasSinceSeq ? latestSeq > Math.floor(sinceSeqRaw!) : false,
+      latestMtime: since ?? Date.now(),
+      latestSeq,
+      overflow: false,
+      dirtyDirs: [],
+      changedFiles: [],
+      watcherActive: connected,
+      remote: true,
+    });
   }
 
   try {
@@ -915,7 +1044,32 @@ filesRouter.get("/changes", async (req, res) => {
 filesRouter.get("/read", async (req, res) => {
   const relPath = req.query.path as string;
   if (!relPath) return res.status(400).json({ detail: "path required" });
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
+
+  if (remote) {
+    try {
+      const read = await remoteReadFile(remote, relPath, MAX_EDITOR_READ_BYTES);
+      const sourceInfo = lookupKnownFileMutation(workspaceDir, relPath, {
+        version: read.version,
+        mtimeMs: read.updatedAt,
+      });
+      return res.json({
+        path: relPath,
+        content: read.content,
+        version: read.version,
+        updatedAt: read.updatedAt,
+        ...(sourceInfo
+          ? {
+              source: sourceInfo.source === "assistant_tool" ? "assistant_tool" : sourceInfo.source,
+              ...(sourceInfo.actor ? { actor: sourceInfo.actor } : {}),
+            }
+          : {}),
+      });
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
 
   try {
     const rustRead = await rustCoreClient.readFile({
@@ -1120,7 +1274,49 @@ filesRouter.post("/write", async (req, res) => {
   if (!relPath) return res.status(400).json({ detail: "path required" });
   try {
     const session = (req as any).userSession as UserSession;
+    const remote = session.remoteWorkspace;
     const workspaceDir = getWorkspace(req);
+
+    if (remote) {
+      try {
+        const result = await remoteWriteFile(
+          remote,
+          relPath,
+          typeof content === "string" ? content : String(content ?? ""),
+          {
+            expectedVersion: typeof expectedVersion === "string" ? expectedVersion : undefined,
+            force: Boolean(force),
+          },
+        );
+        recordKnownFileMutation({
+          workspaceDir,
+          path: relPath,
+          source: "user",
+          actor: session.username,
+          mtimeMs: result.updatedAt,
+          version: result.version,
+        });
+        return res.json({
+          status: "ok",
+          version: result.version,
+          updatedAt: result.updatedAt,
+        });
+      } catch (err) {
+        if (err instanceof RemoteSshError && err.code === "FILE_VERSION_CONFLICT" && err.current) {
+          return res.status(409).json({
+            detail: "File changed since last load",
+            code: "FILE_VERSION_CONFLICT",
+            current: {
+              content: err.current.content,
+              version: err.current.version,
+              updatedAt: err.current.updatedAt,
+              source: "external",
+            },
+          });
+        }
+        return sendRemoteSshError(res, err);
+      }
+    }
     const team = resolveActiveTeam(session);
     if (team) {
       const existingClaim = team.claims.find((claim) => claim.path === relPath);
@@ -1241,7 +1437,16 @@ filesRouter.post("/create", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const { path: relPath, is_directory } = req.body;
   if (!relPath) return res.status(400).json({ detail: "path required" });
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
+  if (remote) {
+    try {
+      await remoteCreateEntry(remote, relPath, Boolean(is_directory));
+      return res.json({ status: "ok" });
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
   try {
     let handledByRust = false;
     try {
@@ -1282,7 +1487,17 @@ filesRouter.post("/copy", async (req, res) => {
   const sourcePath = typeof req.body?.source_path === "string" ? req.body.source_path : "";
   const targetDirectory =
     typeof req.body?.target_directory === "string" ? req.body.target_directory : "";
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
+
+  if (remote) {
+    try {
+      const result = await remoteCopyEntry(remote, sourcePath, targetDirectory);
+      return res.json({ status: "ok", ...result });
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
 
   try {
     let result: { sourcePath: string; path: string; type: "file" | "directory" } | null = null;
@@ -1328,7 +1543,17 @@ filesRouter.post("/move", async (req, res) => {
   const sourcePath = typeof req.body?.source_path === "string" ? req.body.source_path : "";
   const targetDirectory =
     typeof req.body?.target_directory === "string" ? req.body.target_directory : "";
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
+
+  if (remote) {
+    try {
+      const result = await remoteMoveEntry(remote, sourcePath, targetDirectory);
+      return res.json({ status: "ok", ...result });
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
 
   try {
     let result: { sourcePath: string; path: string; type: "file" | "directory" } | null = null;
@@ -1515,7 +1740,16 @@ filesRouter.delete("/delete", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const relPath = req.query.path as string;
   if (!relPath) return res.status(400).json({ detail: "path required" });
+  const remote = getRemoteWorkspace(req);
   const workspaceDir = getWorkspace(req);
+  if (remote) {
+    try {
+      await remoteDeleteEntry(remote, relPath);
+      return res.json({ status: "ok" });
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
   try {
     let scope: "prefix" | "file" | null = null;
     try {
@@ -1552,6 +1786,15 @@ filesRouter.post("/rename", async (req, res) => {
   if (!requireWorkspaceWrite(req, res)) return;
   const { old_path, new_path } = req.body;
   if (!old_path || !new_path) return res.status(400).json({ detail: "paths required" });
+  const remote = getRemoteWorkspace(req);
+  if (remote) {
+    try {
+      await remoteRenameEntry(remote, old_path, new_path);
+      return res.json({ status: "ok" });
+    } catch (err) {
+      return sendRemoteSshError(res, err);
+    }
+  }
   try {
     const wsDir = getWorkspace(req);
     let scope: "prefix" | "file" | null = null;

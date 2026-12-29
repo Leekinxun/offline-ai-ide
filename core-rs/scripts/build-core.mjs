@@ -21,6 +21,8 @@ const profile = isDebug ? "debug" : "release";
 const TARGET_MAP = {
   "mac-arm64": { rustTarget: "aarch64-apple-darwin", bin: "crownforge-core" },
   "mac-x64": { rustTarget: "x86_64-apple-darwin", bin: "crownforge-core" },
+  "linux-x64": { rustTarget: "x86_64-unknown-linux-musl", bin: "crownforge-core", remoteDest: "crownforge-core-linux-x86_64" },
+  "linux-arm64": { rustTarget: "aarch64-unknown-linux-musl", bin: "crownforge-core", remoteDest: "crownforge-core-linux-aarch64" },
   "win-x64": { rustTarget: "x86_64-pc-windows-msvc", bin: "crownforge-core.exe" },
   "win7-x64": {
     rustTarget: process.env.CROWNFORGE_WIN7_RUST_TARGET || "x86_64-pc-windows-msvc",
@@ -87,9 +89,12 @@ if (!fs.existsSync(outputBinPath)) {
   throw new Error(`Expected built binary not found at ${outputBinPath}`);
 }
 
-const vendorCoreDir = path.join(rootDir, "backend", "vendor", "core");
+const remoteSpec = TARGET_MAP[targetName];
+const vendorCoreDir = remoteSpec?.remoteDest
+  ? path.join(rootDir, "backend", "vendor", "core", "remote")
+  : path.join(rootDir, "backend", "vendor", "core");
 fs.mkdirSync(vendorCoreDir, { recursive: true });
-const destBin = path.join(vendorCoreDir, path.basename(outputBinPath));
+const destBin = path.join(vendorCoreDir, remoteSpec?.remoteDest || path.basename(outputBinPath));
 fs.copyFileSync(outputBinPath, destBin);
 if (process.platform !== "win32") {
   fs.chmodSync(destBin, 0o755);

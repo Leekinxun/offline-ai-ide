@@ -27,8 +27,72 @@
 [data-platform="desktop"] .titlebar a,
 [data-platform="desktop"] .titlebar .titlebar-command-btn,
 [data-platform="desktop"] .titlebar .workbench-task-pill,
+[data-platform="desktop"] .titlebar .titlebar-remote-pill,
 [data-platform="desktop"] .titlebar .brand-lockup-subtitle {
   -webkit-app-region: no-drag;
+}
+
+.titlebar-remote-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.titlebar-remote-pill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 9px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.titlebar-remote-pill-main:hover {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.titlebar-remote-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+}
+
+.titlebar-remote-label {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.titlebar-remote-pill-exit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 7px;
+  border: none;
+  border-left: 1px solid rgba(16, 185, 129, 0.25);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.titlebar-remote-pill-exit:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
 }
 
 /* 左侧：品牌与工作区完整路径（完全展开展示，支持选择与复制） */

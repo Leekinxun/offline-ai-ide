@@ -17,13 +17,15 @@ import { buildFileVersion, prepareFileMutationBatch } from "../files/mutationReg
 import { readMemory, writeMemory } from "./memory.js";
 import { loadWorkspaceSkill } from "./skills.js";
 import { evaluateWorkspaceWrite } from "./toolPolicy.js";
-import { runInspectionCommand, runWorkspaceCommand, runReadOnlyShellCommand } from "./shell.js";
+import { runInspectionCommand, runWorkspaceCommand, runReadOnlyShellCommand, runRemoteWorkspaceCommand } from "./shell.js";
 import { planReadOnlyShell } from "./readOnlyShell.js";
 import { networkGrantForTool } from "./networkAccess.js";
 import { createApprovedExecutionPlan } from "../chat/executionPlans.js";
 import { requestAgentQuestion } from "../chat/agentQuestions.js";
 import { readAuthorizedAgentBytes } from "./externalFileAccess.js";
-import { assertAuthorizedContextContent, isBinaryContextBuffer, isExpectedTextPath, NUL_TEXT_RECOVERY } from "./contextPolicy.js";
+import { assertAuthorizedContextContent, evaluateContextPath, isBinaryContextBuffer, isExpectedTextPath, NUL_TEXT_RECOVERY } from "./contextPolicy.js";
+import { remoteReadFile, remoteRenameEntry, remoteWriteFile } from "../remote/sftpFileProvider.js";
+import { RemoteSshError } from "../remote/types.js";
 import { renameWorkspaceFile } from "./renameFile.js";
 import { TraceStore, type CollaborationEventReferences } from "../chat/traceStore.js";
 import { REPOSITORY_INSPECTION_TOOLS, executeRepositoryInspectionTool } from "./repositoryInspection.js";
@@ -180,7 +182,7 @@ export async function runReadFile(
   limit: number | undefined,
   cwd: string,
   options: { offset?: unknown; start_line?: unknown; character_offset?: unknown } = {},
-  context?: Pick<ToolContext, "actorName" | "runId" | "requestId" | "agentProfileId" | "externalReadRoots" | "getExternalReadRoots">
+  context?: Pick<ToolContext, "actorName" | "runId" | "requestId" | "agentProfileId" | "externalReadRoots" | "getExternalReadRoots" | "remoteWorkspace">
 ): Promise<string> {
   try {
     const integer = (value: unknown, name: string, minimum: number): number => {
@@ -197,7 +199,20 @@ export async function runReadFile(
       ? integer(options.start_line, "start_line", 1) - 1
       : options.offset !== undefined ? integer(options.offset, "offset", 0) : 0;
     if (options.character_offset !== undefined) integer(options.character_offset, "character_offset", 0);
-    const file = readAuthorizedAgentBytes(cwd, filePath, context?.getExternalReadRoots?.() ?? context?.externalReadRoots ?? []);
+
+    let file: { path: string; buffer: Buffer; size: number; external: boolean };
+    if (context?.remoteWorkspace) {
+      const normalized = normalizeEditablePath(filePath);
+      const pathPolicy = evaluateContextPath(normalized);
+      if (!pathPolicy.allowed) {
+        throw new Error(`Context file is not authorized: ${pathPolicy.reason || "invalid_path"}`);
+      }
+      const remoteRead = await remoteReadFile(context.remoteWorkspace, normalized);
+      const buf = Buffer.from(remoteRead.content, "utf8");
+      file = { path: normalized, buffer: buf, size: remoteRead.size, external: false };
+    } else {
+      file = readAuthorizedAgentBytes(cwd, filePath, context?.getExternalReadRoots?.() ?? context?.externalReadRoots ?? []);
+    }
     if (!file.external && isBinaryContextBuffer(file.buffer)) {
       if (isExpectedTextPath(file.path) && file.buffer.includes(0) && Buffer.from(file.buffer.toString("utf8"), "utf8").equals(file.buffer)) {
         throw new Error(`Context file is not authorized: binary. ${NUL_TEXT_RECOVERY}`);
@@ -257,7 +272,7 @@ async function runWriteFile(
   filePath: string,
   content: string,
   cwd: string,
-  context: Pick<ToolContext, "actorName" | "runId" | "requestId" | "agentProfileId" | "toolCallId">,
+  context: Pick<ToolContext, "actorName" | "runId" | "requestId" | "agentProfileId" | "toolCallId" | "remoteWorkspace">,
   expectedVersion?: unknown
 ): Promise<string | ToolExecutionResult> {
   try {
@@ -267,6 +282,45 @@ async function runWriteFile(
     if (content.includes("\0")) throw new Error("Text file writes cannot contain NUL bytes. Use escaped text (repr or hex) for binary headers, or an approved command tool to generate binary artifacts.");
     const policy = evaluateWorkspaceWrite(filePath);
     if (!policy.allowed) return `Error: Write blocked by workspace policy: ${policy.reason}`;
+    if (context.remoteWorkspace) {
+      const ctxPolicy = evaluateContextPath(filePath);
+      if (!ctxPolicy.allowed) return `Error: Write blocked by context policy: ${ctxPolicy.reason || "invalid_path"}`;
+      let preimageContent: string | undefined;
+      try {
+        preimageContent = (await remoteReadFile(context.remoteWorkspace, filePath)).content;
+      } catch (err) {
+        if (!(err instanceof RemoteSshError && err.code === "NOT_FOUND")) throw err;
+      }
+      assertFileVersion(cwd, filePath, preimageContent, expectedVersion, true, context);
+      if (preimageContent === content) {
+        return `No changes to ${filePath}`;
+      }
+      const batch = prepareFileMutationBatch([{
+        workspaceDir: cwd,
+        path: filePath,
+        source: "assistant_tool",
+        actor: context.actorName,
+        runId: context.runId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+        preimageContent,
+        postimageContent: content,
+      }], { hunks: true });
+      try {
+        const written = await remoteWriteFile(context.remoteWorkspace, filePath, content, { force: true });
+        batch.commit({ mtimeMs: written.updatedAt });
+      } finally {
+        batch.cancel();
+      }
+      rememberFileWrite(cwd, filePath, content, context, true);
+      return {
+        output: `Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${filePath} (remote)\nversion: ${buildFileVersion(content)}`,
+        fileUpdate: {
+          path: filePath,
+          content,
+        },
+      };
+    }
     const preimageContent = readEditableFile(cwd, filePath);
     assertFileVersion(cwd, filePath, preimageContent, expectedVersion, true, context);
     if (preimageContent === content) {
@@ -306,7 +360,7 @@ async function runEditFile(
   oldText: string,
   newText: string,
   cwd: string,
-  context: Pick<ToolContext, "actorName" | "runId" | "requestId" | "agentProfileId" | "toolCallId">,
+  context: Pick<ToolContext, "actorName" | "runId" | "requestId" | "agentProfileId" | "toolCallId" | "remoteWorkspace">,
   expectedVersion?: unknown
 ): Promise<string | ToolExecutionResult> {
   try {
@@ -314,6 +368,56 @@ async function runEditFile(
     if ((context.runId || context.requestId) && pendingAgentProcesses({ ...context, workspaceDir: cwd }, true).some((process) => process.session.status === "running")) return "Error: Poll or stop the active Agent process before modifying workspace files";
     const policy = evaluateWorkspaceWrite(filePath);
     if (!policy.allowed) return `Error: Edit blocked by workspace policy: ${policy.reason}`;
+    if (context.remoteWorkspace) {
+      const ctxPolicy = evaluateContextPath(filePath);
+      if (!ctxPolicy.allowed) return `Error: Edit blocked by context policy: ${ctxPolicy.reason || "invalid_path"}`;
+      let content: string | undefined;
+      try {
+        content = (await remoteReadFile(context.remoteWorkspace, filePath)).content;
+      } catch (err) {
+        if (err instanceof RemoteSshError && err.code === "NOT_FOUND") {
+          return `Error: File not found: ${filePath}`;
+        }
+        throw err;
+      }
+      assertFileVersion(cwd, filePath, content, expectedVersion, false, context);
+      const replacement = replaceUniqueText(content, oldText, newText);
+      const updatedContent = replacement.content;
+      if (updatedContent === content) {
+        return `No changes to ${filePath}`;
+      }
+      if (updatedContent.includes("\0")) throw new Error("Text file writes cannot contain NUL bytes. Use escaped text (repr or hex) for binary headers, or an approved command tool to generate binary artifacts.");
+      const batch = prepareFileMutationBatch([{
+        workspaceDir: cwd,
+        path: filePath,
+        source: "assistant_tool",
+        actor: context.actorName,
+        runId: context.runId,
+        requestId: context.requestId,
+        toolCallId: context.toolCallId,
+        preimageContent: content,
+        postimageContent: updatedContent,
+      }], { hunks: true });
+      try {
+        const written = await remoteWriteFile(context.remoteWorkspace, filePath, updatedContent, { force: true });
+        batch.commit({ mtimeMs: written.updatedAt });
+      } finally {
+        batch.cancel();
+      }
+      rememberFileWrite(cwd, filePath, updatedContent, context, false);
+      return {
+        output: `Edited ${filePath} (remote)\nversion: ${buildFileVersion(updatedContent)}`,
+        fileUpdate: {
+          path: filePath,
+          content: updatedContent,
+          selection: createSelectionRange(
+            updatedContent,
+            replacement.offset,
+            replacement.offset + replacement.replacementLength
+          ),
+        },
+      };
+    }
     const content = readEditableFile(cwd, filePath);
     if (content === undefined) return `Error: File not found: ${filePath}`;
     assertFileVersion(cwd, filePath, content, expectedVersion, false, context);
@@ -439,6 +543,24 @@ export const TOOL_DISPATCH: Record<string, ToolHandler> = {
   bash: async (args, ctx) => {
     const command = typeof args.command === "string" ? args.command : "";
     if (ctx.readOnlyShellCommand !== undefined && (command !== ctx.readOnlyShellCommand || args.allow_network === true)) return "Error: Read-only command changed after authorization";
+    if (ctx.remoteWorkspace) {
+      if (args.allow_network !== true && planReadOnlyShell(command)) {
+        return runRemoteWorkspaceCommand(command, ctx.remoteWorkspace, ctx.workspaceDir, ctx.signal, {
+          readOnly: true,
+          onOutputChunk: ctx.onToolOutput,
+        });
+      }
+      if (ctx.readOnlyShellCommand !== undefined) return "Error: Read-only authorization cannot run a writable shell";
+      let networkExecutionGrant;
+      try { networkExecutionGrant = networkGrantForTool(ctx, args); }
+      catch (error) { return `Error: ${error instanceof Error ? error.message : "Network opt-in denied"}`; }
+      return runRemoteWorkspaceCommand(command, ctx.remoteWorkspace, ctx.workspaceDir, ctx.signal, {
+        readOnly: ctx.mode === "review" || ctx.mode === "plan",
+        compatibilityShellAuthorized: ctx.compatibilityShellAuthorized === true,
+        networkExecutionGrant,
+        onOutputChunk: ctx.onToolOutput,
+      });
+    }
     if (args.allow_network !== true && planReadOnlyShell(command)) {
       return runReadOnlyShellCommand(command, ctx.workspaceDir, ctx.signal, { readPaths: ctx.filesystemSandbox?.readPaths || [], writePaths: [] }, ctx.onToolOutput);
     }
@@ -466,9 +588,9 @@ export const TOOL_DISPATCH: Record<string, ToolHandler> = {
   read_file: async (args, ctx) =>
     runReadFile(args.path as string, args.limit as number | undefined, ctx.workspaceDir, args, ctx),
 
-  find_files: async (args, ctx) => executeRepositoryInspectionTool("find_files", args, ctx.workspaceDir, ctx.signal),
-  search_files: async (args, ctx) => executeRepositoryInspectionTool("search_files", args, ctx.workspaceDir, ctx.signal),
-  list_directory: async (args, ctx) => executeRepositoryInspectionTool("list_directory", args, ctx.workspaceDir, ctx.signal),
+  find_files: async (args, ctx) => executeRepositoryInspectionTool("find_files", args, ctx.workspaceDir, ctx.signal, ctx.remoteWorkspace),
+  search_files: async (args, ctx) => executeRepositoryInspectionTool("search_files", args, ctx.workspaceDir, ctx.signal, ctx.remoteWorkspace),
+  list_directory: async (args, ctx) => executeRepositoryInspectionTool("list_directory", args, ctx.workspaceDir, ctx.signal, ctx.remoteWorkspace),
 
   write_file: async (args, ctx) =>
     runWriteFile(
@@ -490,6 +612,41 @@ export const TOOL_DISPATCH: Record<string, ToolHandler> = {
     ),
 
   rename_file: async (args, ctx) => {
+    if (ctx.remoteWorkspace) {
+      try {
+        const sourcePath = normalizeEditablePath(String(args.source_path || ""));
+        const targetPath = normalizeEditablePath(String(args.target_path || ""));
+        for (const p of [sourcePath, targetPath]) {
+          const wp = evaluateWorkspaceWrite(p);
+          if (!wp.allowed) return `Error: Rename blocked by workspace policy: ${wp.reason}`;
+          const cp = evaluateContextPath(p);
+          if (!cp.allowed) return `Error: Rename path is not authorized: ${cp.reason}`;
+        }
+        const sourceRead = await remoteReadFile(ctx.remoteWorkspace, sourcePath);
+        assertFileVersion(ctx.workspaceDir, sourcePath, sourceRead.content, args.expected_version, true, ctx);
+        const version = buildFileVersion(sourceRead.content);
+        if (sourcePath === targetPath) {
+          return { output: JSON.stringify({ source_path: sourcePath, path: targetPath, version, renamed: false }) };
+        }
+        const batch = prepareFileMutationBatch([
+          { workspaceDir: ctx.workspaceDir, path: sourcePath, source: "assistant_tool", actor: ctx.actorName, runId: ctx.runId, requestId: ctx.requestId, toolCallId: ctx.toolCallId, preimageContent: sourceRead.content },
+          { workspaceDir: ctx.workspaceDir, path: targetPath, source: "assistant_tool", actor: ctx.actorName, runId: ctx.runId, requestId: ctx.requestId, toolCallId: ctx.toolCallId, postimageContent: sourceRead.content },
+        ], { notify: false });
+        try {
+          await remoteRenameEntry(ctx.remoteWorkspace, sourcePath, targetPath);
+          batch.commit({ mtimeMs: Date.now() });
+        } finally {
+          batch.cancel();
+        }
+        rememberFileWrite(ctx.workspaceDir, targetPath, sourceRead.content, ctx, true);
+        return {
+          output: JSON.stringify({ source_path: sourcePath, path: targetPath, version, renamed: true }),
+          fileUpdate: { path: targetPath, previousPath: sourcePath, previousVersion: version, content: sourceRead.content },
+        };
+      } catch (e: any) {
+        return `Error: ${e.message}`;
+      }
+    }
     const result = renameWorkspaceFile({ workspaceDir: ctx.workspaceDir, source_path: args.source_path, target_path: args.target_path, expected_version: args.expected_version }, ctx);
     return {
       output: JSON.stringify({ source_path: result.sourcePath, path: result.path, version: result.version, renamed: result.changed }),

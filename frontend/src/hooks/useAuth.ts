@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import type { RemoteWorkspaceTarget } from "../types";
 import { AUTH_TOKEN_KEY, ISOLATED_AUTH_TOKEN_KEY, AuthSessionError, fetchCurrentAuthSession, persistVerifiedAuthToken, createWindowAuthSession, persistWindowWorkspace, WINDOW_WORKSPACE_KEY } from "./authSession";
 
 const TOKEN_KEY = AUTH_TOKEN_KEY;
@@ -52,6 +53,7 @@ interface AuthUser {
   isAdmin: boolean;
   isolated: boolean;
   desktop: boolean;
+  remoteWorkspace: RemoteWorkspaceTarget | null;
 }
 
 export type DesktopFolderPickResult =
@@ -86,6 +88,7 @@ export function useAuth() {
       setUser({
         username: data.username, workspaceDir: data.workspaceDir,
         isAdmin: Boolean(data.isAdmin), isolated: Boolean(data.isolated), desktop: Boolean(data.desktop),
+        remoteWorkspace: data.remoteWorkspace ?? null,
       });
     }).catch((error: unknown) => {
       if (cancelled || version !== authVersionRef.current) return;
@@ -146,6 +149,7 @@ export function useAuth() {
         isAdmin: Boolean(data.isAdmin),
         isolated: false,
         desktop: Boolean(data.desktop),
+        remoteWorkspace: data.remoteWorkspace ?? null,
       });
       return null; // no error
     } catch {
@@ -211,7 +215,7 @@ export function useAuth() {
       const data = await res.json();
       setUser((prev) => {
         if (prev) persistWindowWorkspace(prev.username, data.workspaceDir, sessionStorage);
-        return prev ? { ...prev, workspaceDir: data.workspaceDir } : null;
+        return prev ? { ...prev, workspaceDir: data.workspaceDir, remoteWorkspace: null } : null;
       });
       return true;
     } catch {
@@ -238,7 +242,7 @@ export function useAuth() {
       }
       setUser((previous) => {
         if (previous) persistWindowWorkspace(previous.username, data.workspaceDir, sessionStorage);
-        return previous ? { ...previous, workspaceDir: data.workspaceDir } : null;
+        return previous ? { ...previous, workspaceDir: data.workspaceDir, remoteWorkspace: null } : null;
       });
       return { status: "selected" };
     } catch {
@@ -246,5 +250,55 @@ export function useAuth() {
     }
   }, [token, user?.desktop, user?.isolated]);
 
-  return { token, user, loading, connectionUnavailable, retryConnection, login, register, logout, changeWorkspace, pickDesktopWorkspace };
+  const applyRemoteWorkspace = useCallback((workspaceDir: string, remoteWorkspace: RemoteWorkspaceTarget | null) => {
+    setUser((previous) => {
+      if (!previous) return null;
+      if (!remoteWorkspace) {
+        persistWindowWorkspace(previous.username, workspaceDir, sessionStorage);
+      }
+      return {
+        ...previous,
+        workspaceDir,
+        remoteWorkspace,
+      };
+    });
+  }, []);
+
+  const returnToLocalWorkspace = useCallback(async (disconnectSsh = false): Promise<boolean> => {
+    if (!token) return false;
+    try {
+      const res = await fetch("/api/ssh/workspace/local", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ disconnect: disconnectSsh }),
+      });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (typeof data.workspaceDir === "string") {
+        applyRemoteWorkspace(data.workspaceDir, null);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [applyRemoteWorkspace, token]);
+
+  return {
+    token,
+    user,
+    loading,
+    connectionUnavailable,
+    retryConnection,
+    login,
+    register,
+    logout,
+    changeWorkspace,
+    pickDesktopWorkspace,
+    applyRemoteWorkspace,
+    returnToLocalWorkspace,
+  };
 }

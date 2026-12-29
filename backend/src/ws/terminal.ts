@@ -9,6 +9,7 @@ import { createConsoleStreamDecoder } from "../utils/consoleEncoding.js";
 import { isSamePath, sessionManager, type UserSession } from "../auth/sessionManager.js";
 import { TerminalSessions, TerminalSessionError, type TerminalProcess, type TerminalSocket, type TerminalAttach } from "../run/terminalSessions.js";
 import { canWriteActiveWorkspace } from "../team/sessionBridge.js";
+import { sshConnectionPool } from "../remote/sshConnectionPool.js";
 
 const INHERITED_ENV = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP", "HOME"] as const;
 const WINDOWS_ENV = ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA"] as const;
@@ -346,16 +347,36 @@ export function launchTerminalProcess(workspaceDir: string, forceFallback = fals
 }
 
 const terminalSessions = new TerminalSessions({
-  launch: (workspace) => launchTerminalProcess(workspace),
+  launch: (workspace, identity) => {
+    const session = identity ? sessionManager.getSession(identity.windowToken, { touch: false }) : undefined;
+    if (session?.remoteWorkspace) {
+      return sshConnectionPool.openPtyShell(session.remoteWorkspace.connectionId, {
+        cwd: session.remoteWorkspace.remotePath,
+      });
+    }
+    return launchTerminalProcess(workspace);
+  },
   resolveWindow: (token) => {
     const session = sessionManager.getSession(token, { touch: false });
     if (!session || !canWriteActiveWorkspace(session)) return null;
     const namespace = sessionManager.getVerifiedSessionNamespace(session);
     if (!namespace) return null;
+    if (session.remoteWorkspace && !sshConnectionPool.isConnected(session.remoteWorkspace.connectionId)) {
+      return null;
+    }
     try {
       const workspace = workspaceRoot(session.workspaceDir);
       if (!isSamePath(workspace, path.resolve(session.workspaceDir))) return null;
-      return { namespace, windowToken: token, username: session.username, workspace };
+      const remoteKey = session.remoteWorkspace
+        ? `${session.remoteWorkspace.connectionId}:${session.remoteWorkspace.remotePath}`
+        : undefined;
+      return {
+        namespace,
+        windowToken: token,
+        username: session.username,
+        workspace,
+        ...(remoteKey ? { remoteKey } : {}),
+      };
     }
     catch { return null; }
   },

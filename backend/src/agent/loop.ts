@@ -339,6 +339,7 @@ export async function runAgentLoop(
   const toolLoopGuard = new ToolLoopGuard();
   const toolCtx = {
     workspaceDir: session.workspaceDir,
+    ...(session.remoteWorkspace ? { remoteWorkspace: session.remoteWorkspace } : {}),
     vllmApiUrl: modelEndpoint.apiUrl,
     vllmApiKey: modelEndpoint.apiKey,
     modelName,
@@ -829,7 +830,7 @@ export async function runAgentLoop(
     const beforeHeuristic = estimateMessageTokens(messages);
     const baseTarget = requestedTarget ?? contextRequestBudget({
       threshold: config.contextCompactThreshold,
-      systemPrompt: lastSystemPrompt || buildSystemPromptBundle(session.workspaceDir, todoManager.render(), { readOnlyWorkspace, mode }).text,
+      systemPrompt: lastSystemPrompt || buildSystemPromptBundle(session.workspaceDir, todoManager.render(), { readOnlyWorkspace, mode, remoteWorkspace: session.remoteWorkspace }).text,
       tools: lastAvailableTools,
       maxOutputTokens: agentProfile.budget.maxOutputTokens,
     }).historyTarget;
@@ -1014,6 +1015,7 @@ export async function runAgentLoop(
         readOnlyWorkspace, mode, executionPlan: control?.executionPlan,
         scopePath: activeEditorPath && evaluateContextPath(activeEditorPath).allowed ? activeEditorPath : undefined,
         omitTodo: true,
+        remoteWorkspace: session.remoteWorkspace,
       });
       const hasAttachmentContext = messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "attachment_ref"));
       const systemPrompt = systemPromptBundle.text + (hasAttachmentContext ? `\n\n## Attached material\n${ATTACHMENT_SYSTEM_RULE}` : "");

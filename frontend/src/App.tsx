@@ -9,6 +9,7 @@ import { LoginPage } from "./components/LoginPage";
 import { LandingPage } from "./components/LandingPage";
 import { BrandMark } from "./components/BrandMark";
 import { DesktopServerConnection } from "./components/DesktopServerConnection";
+import { RemoteSshModal } from "./components/RemoteSshModal";
 import { TitleBar } from "./components/TitleBar";
 import { ActivityRail } from "./components/ActivityRail";
 import { WorkbenchLeftDock } from "./components/WorkbenchLeftDock";
@@ -58,6 +59,7 @@ import {
   FileSelectionRange,
   OpenFile,
   ReferenceLocation,
+  RemoteWorkspaceTarget,
   SelectionInfo,
 } from "./types";
 import { useI18n } from "./i18n";
@@ -232,6 +234,7 @@ function DesktopApp() {
       token={auth.token}
       username={auth.user.username}
       workspaceDir={auth.user.workspaceDir}
+      remoteWorkspace={auth.user.remoteWorkspace}
       isAdmin={auth.user.isAdmin}
       isolatedWindow={auth.user.isolated}
       desktopApp={auth.user.desktop}
@@ -239,6 +242,8 @@ function DesktopApp() {
       onSessionExpired={handleSessionExpired}
       onChangeWorkspace={auth.changeWorkspace}
       onPickDesktopWorkspace={auth.pickDesktopWorkspace}
+      onApplyRemoteWorkspace={auth.applyRemoteWorkspace}
+      onReturnToLocalWorkspace={auth.returnToLocalWorkspace}
       theme={theme}
       onToggleTheme={toggleTheme}
       editorFont={editorFont}
@@ -252,6 +257,7 @@ interface AuthenticatedAppProps {
   token: string;
   username: string;
   workspaceDir: string;
+  remoteWorkspace: RemoteWorkspaceTarget | null;
   isAdmin: boolean;
   isolatedWindow: boolean;
   desktopApp: boolean;
@@ -259,6 +265,8 @@ interface AuthenticatedAppProps {
   onSessionExpired: () => void;
   onChangeWorkspace: (path: string) => Promise<boolean>;
   onPickDesktopWorkspace: () => Promise<DesktopFolderPickResult>;
+  onApplyRemoteWorkspace: (workspaceDir: string, remoteWorkspace: RemoteWorkspaceTarget | null) => void;
+  onReturnToLocalWorkspace: (disconnectSsh?: boolean) => Promise<boolean>;
   theme: "light" | "dark";
   onToggleTheme: () => void;
   editorFont: string;
@@ -282,6 +290,7 @@ function AuthenticatedApp({
   token,
   username,
   workspaceDir,
+  remoteWorkspace,
   isAdmin,
   isolatedWindow,
   desktopApp,
@@ -289,6 +298,8 @@ function AuthenticatedApp({
   onSessionExpired,
   onChangeWorkspace,
   onPickDesktopWorkspace,
+  onApplyRemoteWorkspace,
+  onReturnToLocalWorkspace,
   theme,
   onToggleTheme,
   editorFont,
@@ -321,6 +332,7 @@ function AuthenticatedApp({
   }, []);
 
   const [workspaceView, setWorkspaceView] = useState<"chat" | "files">("files");
+  const [remoteSshVisible, setRemoteSshVisible] = useState(false);
   const mainLayoutRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const compareEditorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -1598,7 +1610,9 @@ function AuthenticatedApp({
   const activeConflictSourceMessage = activeConflictFile
     ? getConflictSourceMessage(activeConflictFile)
     : null;
-  const workspaceLabel = workspaceDir.split(/[\\/]/).filter(Boolean).pop() || workspaceDir;
+  const workspaceLabel = remoteWorkspace
+    ? remoteWorkspace.remotePath.split("/").filter(Boolean).pop() || remoteWorkspace.host
+    : workspaceDir.split(/[\\/]/).filter(Boolean).pop() || workspaceDir;
 
 
   const activeConversation = chat.currentConversationId
@@ -1650,6 +1664,17 @@ function AuthenticatedApp({
         onResetZoom={resetZoom}
         onOpenSettings={() => setSettingsVisible(true)}
         desktopApp={desktopApp}
+        remoteWorkspace={remoteWorkspace}
+        onOpenRemoteSsh={!isolatedWindow ? () => setRemoteSshVisible(true) : undefined}
+        onReturnToLocalWorkspace={
+          remoteWorkspace
+            ? () => {
+                void onReturnToLocalWorkspace(false).then((ok) => {
+                  if (ok) showToast("已返回本地工作区");
+                });
+              }
+            : undefined
+        }
         onOpenMobilePairing={() => setMobilePairingVisible(true)}
         onPickDesktopWorkspace={() => void onPickDesktopWorkspace()}
         onLogout={onLogout}
@@ -2139,6 +2164,21 @@ function AuthenticatedApp({
 
       {/* Toast */}
       {toast && <div className="toast">{toast}</div>}
+
+      <RemoteSshModal
+        visible={remoteSshVisible}
+        token={token}
+        currentRemoteWorkspace={remoteWorkspace}
+        onClose={() => setRemoteSshVisible(false)}
+        onWorkspaceOpened={(nextWorkspaceDir, nextRemote) => {
+          onApplyRemoteWorkspace(nextWorkspaceDir, nextRemote);
+          showToast(`已连接远程工作区：${nextRemote.label}`);
+        }}
+        onReturnToLocal={async (disconnectSsh = false) => {
+          const ok = await onReturnToLocalWorkspace(disconnectSsh);
+          if (ok) showToast("已返回本地工作区");
+        }}
+      />
 
       <WorkbenchModals
         token={token}

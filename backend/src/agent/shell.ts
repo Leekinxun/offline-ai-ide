@@ -8,6 +8,9 @@ import { readAuthorizedWorkspaceFile } from "./contextPolicy.js";
 import { consumeNetworkExecutionGrant, type NetworkExecutionGrant } from "./networkAccess.js";
 import { planReadOnlyShell, resolveReadOnlyExecutable } from "./readOnlyShell.js";
 import { agentShellInvocation, usesNativeWindowsAgent, windowsInspectionInvocation } from "./windowsShell.js";
+import { redactSecrets } from "./secretRedaction.js";
+import { sshConnectionPool } from "../remote/sshConnectionPool.js";
+import type { RemoteWorkspaceTarget } from "../remote/types.js";
 
 export const DEFAULT_COMPATIBILITY_SHELL_LIMITS: Readonly<ProcessResourceLimits> = Object.freeze({
   cpuTimeMs: 60_000,
@@ -150,6 +153,54 @@ export async function runWorkspaceCommand(
     filesystem: options.filesystem || { workspaceDir: cwd, readPaths: ["."], writePaths: ["."] },
     onOutputChunk: options.onOutputChunk,
   });
+}
+
+export async function runRemoteWorkspaceCommand(
+  command: string,
+  remote: RemoteWorkspaceTarget,
+  shadowWorkspaceDir: string,
+  signal?: AbortSignal,
+  options: WorkspaceCommandOptions & { readOnly?: boolean } = {},
+): Promise<string> {
+  if (options.readOnly) {
+    const plan = planReadOnlyShell(command);
+    const inspection = evaluateInspectionCommand(command, () => ({ allowed: true }));
+    if (!plan && !inspection.allowed) {
+      return `Error: Command blocked by workspace policy: ${inspection.reason}`;
+    }
+  } else {
+    const policy = evaluateShellCommand(command, {
+      compatibilityShellAuthorized: options.compatibilityShellAuthorized === true,
+      networkAccessAuthorized: Boolean(options.networkExecutionGrant),
+      workspaceDir: shadowWorkspaceDir,
+    });
+    if (!policy.allowed) return `Error: Command blocked by workspace policy: ${policy.reason}`;
+  }
+  if (signal?.aborted) return "Error: Stopped before remote shell execution";
+  if (options.networkExecutionGrant) {
+    try { consumeNetworkExecutionGrant(options.networkExecutionGrant, shadowWorkspaceDir, command, "bash"); }
+    catch (error) { return `Error: ${error instanceof Error ? error.message : "Invalid network approval"}`; }
+  }
+
+  try {
+    const res = await sshConnectionPool.execCommand(remote.connectionId, command, {
+      cwd: remote.remotePath,
+      timeoutMs: options.resourceLimits?.wallTimeMs ?? 60_000,
+      maxBytes: 2 * 1024 * 1024,
+      signal,
+      onOutputChunk: options.onOutputChunk
+        ? (chunk) => options.onOutputChunk?.(redactSecrets(chunk))
+        : undefined,
+    });
+    const combined = redactSecrets(
+      [res.stdout, res.stderr ? (res.stdout ? `\n${res.stderr}` : res.stderr) : ""].join(""),
+    ).trimEnd();
+    const exitInfo = res.exitCode === 0 ? "" : `\n[exit code: ${res.exitCode ?? "signal"}]`;
+    const truncInfo = res.truncated ? "\n... output truncated" : "";
+    return `${combined || "(no output)"}${exitInfo}${truncInfo}`;
+  } catch (error) {
+    return `Error: ${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
 export { runWorkspaceProcess } from "./processSandbox.js";

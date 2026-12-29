@@ -101,3 +101,16 @@ test("isLegacyWindowsRelease identifies Windows 7/8/8.1 kernels only", () => {
   assert.equal(isLegacyWindowsRelease("win32", "10.0.19045"), false);
   assert.equal(isLegacyWindowsRelease("darwin", "6.1.7601"), false);
 });
+
+test("NSIS seamless in-place upgrade script stops background processes and preserves user data", () => {
+  const installerNsh = fs.readFileSync(path.join(__dirname, "build", "installer.nsh"), "utf8");
+  assert.match(installerNsh, /!macro customInit/);
+  assert.match(installerNsh, /!macro customUnInit/);
+  assert.match(installerNsh, /!macro customUnInstallCheck\b/);
+  assert.match(installerNsh, /crownforge-core\.exe/);
+  assert.match(installerNsh, /CrownForge\.exe/);
+
+  const packageMjs = fs.readFileSync(path.join(__dirname, "scripts", "package.mjs"), "utf8");
+  assert.match(packageMjs, /deleteAppDataOnUninstall:\s*false/);
+  assert.match(packageMjs, /installer\.nsh/);
+});

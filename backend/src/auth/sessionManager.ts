@@ -10,6 +10,7 @@ import { canWriteActiveWorkspace, getTeamManager, setActiveTeamId } from "../tea
 import { reconcileChangeSetReviewRuns } from "../chat/changeSetReviewRun.js";
 import { warmTypeScriptLanguageService } from "../utils/typescriptLanguageService.js";
 import { hashPassword, hashPasswordAsync, isPasswordHash, verifyPassword, verifyPasswordAsync } from "./password.js";
+import type { RemoteWorkspaceTarget } from "../remote/types.js";
 
 const DESKTOP_SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 const DESKTOP_SESSION_ABSOLUTE_MS = 24 * 60 * 60 * 1000;
@@ -71,6 +72,8 @@ export interface UserSession {
   workspaceRoot: string;
   isAdmin: boolean;
   isolated: boolean;
+  remoteWorkspace?: RemoteWorkspaceTarget;
+  localWorkspaceBeforeRemote?: string;
   taskManager: TaskManager;
   messageBus: MessageBus;
   teammateManager: TeammateManager;
@@ -86,6 +89,7 @@ export interface SessionSummary {
   workspaceRoot: string;
   isAdmin: boolean;
   isolated: boolean;
+  remoteWorkspace?: RemoteWorkspaceTarget;
   expiresAt?: number;
 }
 
@@ -929,6 +933,8 @@ export class SessionManager {
 
     const previousWorkspace = session.workspaceDir;
     session.workspaceDir = resolved;
+    session.remoteWorkspace = undefined;
+    session.localWorkspaceBeforeRemote = undefined;
     const singletons = createSessionSingletonsForManager(resolved);
     session.taskManager = singletons.taskManager;
     session.messageBus = singletons.messageBus;
@@ -954,6 +960,8 @@ export class SessionManager {
 
     const previousWorkspace = session.workspaceDir;
     session.workspaceDir = resolved;
+    session.remoteWorkspace = undefined;
+    session.localWorkspaceBeforeRemote = undefined;
     const singletons = createSessionSingletonsForManager(resolved);
     session.taskManager = singletons.taskManager;
     session.messageBus = singletons.messageBus;
@@ -1001,6 +1009,8 @@ export class SessionManager {
     const previousWorkspace = session.workspaceDir;
     session.workspaceDir = canonicalWorkspace;
     session.workspaceRoot = canonicalWorkspace;
+    session.remoteWorkspace = undefined;
+    session.localWorkspaceBeforeRemote = undefined;
     session.taskManager = singletons.taskManager;
     session.messageBus = singletons.messageBus;
     session.teammateManager = singletons.teammateManager;
@@ -1013,6 +1023,86 @@ export class SessionManager {
 
     this.notifyWorkspaceChanged(token, previousWorkspace, canonicalWorkspace);
     return { workspaceDir: canonicalWorkspace, workspaceRoot: canonicalWorkspace };
+  }
+
+  private resolveShadowWorkspaceDir(target: RemoteWorkspaceTarget): string {
+    const baseRoot = process.env.TEAM_STORE_ROOT
+      ? path.resolve(process.env.TEAM_STORE_ROOT)
+      : path.dirname(this.configPath);
+    const hash = crypto
+      .createHash("sha256")
+      .update(`${target.host}:${target.port}:${target.username}:${target.remotePath}`)
+      .digest("hex")
+      .slice(0, 20);
+    const shadowDir = path.join(baseRoot, "remote-workspaces", hash);
+    fs.mkdirSync(shadowDir, { recursive: true });
+    return fs.realpathSync.native(shadowDir);
+  }
+
+  openRemoteSshWorkspace(
+    token: string,
+    target: RemoteWorkspaceTarget,
+  ): { workspaceDir: string; remoteWorkspace: RemoteWorkspaceTarget } | null {
+    const session = this.getSession(token);
+    if (!session || session.isolated) return null;
+
+    const shadowDir = this.resolveShadowWorkspaceDir(target);
+    const previousWorkspace = session.workspaceDir;
+    if (!session.remoteWorkspace) {
+      session.localWorkspaceBeforeRemote = previousWorkspace;
+    }
+    session.workspaceDir = shadowDir;
+    session.remoteWorkspace = { ...target };
+
+    const singletons = createSessionSingletonsForManager(shadowDir);
+    session.taskManager = singletons.taskManager;
+    session.messageBus = singletons.messageBus;
+    session.teammateManager = singletons.teammateManager;
+    setActiveTeamId(session, null);
+
+    this.notifyWorkspaceChanged(token, previousWorkspace, shadowDir);
+    return { workspaceDir: shadowDir, remoteWorkspace: session.remoteWorkspace };
+  }
+
+  closeRemoteWorkspace(token: string): { workspaceDir: string; remoteWorkspace: null } | null {
+    const session = this.getSession(token);
+    if (!session) return null;
+    if (!session.remoteWorkspace) {
+      return { workspaceDir: session.workspaceDir, remoteWorkspace: null };
+    }
+
+    const previousWorkspace = session.workspaceDir;
+    const candidates = [
+      session.localWorkspaceBeforeRemote,
+      session.workspaceRoot,
+      config.defaultWorkspaceDir,
+    ].filter((item): item is string => Boolean(item));
+
+    let restored = session.workspaceRoot;
+    for (const candidate of candidates) {
+      try {
+        const resolved = path.resolve(candidate);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+          restored = fs.realpathSync.native(resolved);
+          break;
+        }
+      } catch {
+        // try next fallback
+      }
+    }
+
+    session.remoteWorkspace = undefined;
+    session.localWorkspaceBeforeRemote = undefined;
+    session.workspaceDir = restored;
+
+    const singletons = createSessionSingletonsForManager(restored);
+    session.taskManager = singletons.taskManager;
+    session.messageBus = singletons.messageBus;
+    session.teammateManager = singletons.teammateManager;
+    setActiveTeamId(session, null);
+
+    this.notifyWorkspaceChanged(token, previousWorkspace, restored);
+    return { workspaceDir: restored, remoteWorkspace: null };
   }
 
   listUserWorkspaceDirectories(

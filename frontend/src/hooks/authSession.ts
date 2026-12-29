@@ -1,3 +1,5 @@
+import type { RemoteWorkspaceTarget } from "../types";
+
 export const AUTH_TOKEN_KEY = "ai-ide-token";
 export const ISOLATED_AUTH_TOKEN_KEY = "ai-ide-isolated-token";
 export const WINDOW_WORKSPACE_KEY = "ai-ide-window-workspace";
@@ -52,6 +54,7 @@ export interface VerifiedAuthSession {
   isolated: boolean;
   desktop: boolean;
   token?: string;
+  remoteWorkspace?: RemoteWorkspaceTarget | null;
 }
 
 export function persistWindowWorkspace(username: string, workspaceDir: string, session: TokenStorage): void {

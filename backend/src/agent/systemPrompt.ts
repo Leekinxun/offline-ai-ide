@@ -10,6 +10,7 @@ import type { ContextSourceHint } from "./contextManifest.js";
 import { redactSecrets } from "./secretRedaction.js";
 import { getWindowsAgentSettings } from "../run/windowsAgentSettings.js";
 import { isLegacyWindowsCompatShellEnabled } from "./windowsNativeSandbox.js";
+import type { RemoteWorkspaceTarget } from "../remote/types.js";
 
 const DEFAULT_BASE_INSTRUCTIONS = `# Role and Purpose
 
@@ -198,7 +199,22 @@ function loadPersistentContext(workspaceDir: string): string {
   return content ? `# Persistent Context\n\n${content}` : "";
 }
 
-function buildWorkspaceContext(workspaceDir: string, readOnlyWorkspace: boolean): string {
+function buildWorkspaceContext(
+  workspaceDir: string,
+  readOnlyWorkspace: boolean,
+  remoteWorkspace?: RemoteWorkspaceTarget,
+): string {
+  if (remoteWorkspace) {
+    return `# Workspace Context
+
+- Remote SSH Workspace: ${remoteWorkspace.username}@${remoteWorkspace.host}:${remoteWorkspace.port}
+- Root: ${remoteWorkspace.remotePath}
+- Transport: ${remoteWorkspace.accelerated ? "SSH tunnel + remote crownforge-core" : "Direct SSH/SFTP"}
+- Tool paths are POSIX relative paths under ${remoteWorkspace.remotePath}.
+- Capability: ${readOnlyWorkspace ? "read-only inspection" : "read, write, and approval-gated remote SSH command execution"}.
+- Agent file tools (read_file, write_file, edit_file, rename_file, list_directory, find_files, search_files) operate directly on the remote Linux server.
+- Agent shell commands (bash) run directly on the remote Linux host over SSH (NOT inside a local Windows/WSL sandbox). Use POSIX shell syntax and relative workspace paths. Do not claim local OS sandbox isolation.`;
+  }
   const execution = process.platform === "win32"
     ? isLegacyWindowsCompatShellEnabled()
       ? "\n- Agent commands run on legacy Windows (Windows 7/8) via PowerShell 2.0+ in explicit approval-gated compatibility mode WITHOUT an OS AppContainer sandbox or WSL2. Keep scripts compatible with PowerShell 2.0 (avoid ::new(), Get-Content -Raw, and Get-Content -Tail). All workspace policy checks and user approval prompts still apply; do not claim OS sandbox isolation."
@@ -252,7 +268,7 @@ function buildExecutionPlanContext(plan?: ExecutionPlan): string {
 export function buildSystemPrompt(
   workspaceDir: string,
   todoState: string,
-  options?: { readOnlyWorkspace?: boolean; mode?: AgentMode; executionPlan?: ExecutionPlan; scopePath?: string; targetPath?: string; activePath?: string }
+  options?: { readOnlyWorkspace?: boolean; mode?: AgentMode; executionPlan?: ExecutionPlan; scopePath?: string; targetPath?: string; activePath?: string; remoteWorkspace?: RemoteWorkspaceTarget }
 ): string {
   return buildSystemPromptBundle(workspaceDir, todoState, options).text;
 }
@@ -265,7 +281,7 @@ export interface SystemPromptBundle {
 export function buildSystemPromptBundle(
   workspaceDir: string,
   todoState: string,
-  options?: { readOnlyWorkspace?: boolean; mode?: AgentMode; executionPlan?: ExecutionPlan; scopePath?: string; targetPath?: string; activePath?: string; omitTodo?: boolean }
+  options?: { readOnlyWorkspace?: boolean; mode?: AgentMode; executionPlan?: ExecutionPlan; scopePath?: string; targetPath?: string; activePath?: string; omitTodo?: boolean; remoteWorkspace?: RemoteWorkspaceTarget }
 ): SystemPromptBundle {
   const readOnlyWorkspace = Boolean(options?.readOnlyWorkspace);
   const mode = options?.mode || "code";
@@ -273,7 +289,7 @@ export function buildSystemPromptBundle(
   const parts: Array<{ text: string; source: ContextSourceHint }> = [];
   const add = (text: string, source: ContextSourceHint) => { if (text.trim()) parts.push({ text, source }); };
   add(configuredBase, { kind: "system_instruction", sourceType: "platform_runtime", reason: "Configured agent role and operating instructions", trust: "platform", integrity: "verified_digest" });
-  add(buildWorkspaceContext(workspaceDir, readOnlyWorkspace), { kind: "workspace_scope", sourceType: "runtime_workspace", reason: "Effective workspace capability boundary", trust: "platform", integrity: "verified_digest" });
+  add(buildWorkspaceContext(workspaceDir, readOnlyWorkspace, options?.remoteWorkspace), { kind: "workspace_scope", sourceType: "runtime_workspace", reason: "Effective workspace capability boundary", trust: "platform", integrity: "verified_digest" });
   if (!options?.omitTodo) {
     add(buildTodoContext(todoState), { kind: "todo_state", sourceType: "runtime_todo", reason: "Current run task state", trust: "local_tool_output", integrity: "observed" });
   }

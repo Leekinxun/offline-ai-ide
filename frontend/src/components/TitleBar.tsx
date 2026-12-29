@@ -10,15 +10,17 @@ import {
   Moon,
   PanelLeft,
   Plus,
+  Server,
   Settings,
   Smartphone,
   Sun,
+  Unplug,
   ZoomIn,
   Globe,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import { BrandMark } from "./BrandMark";
-import type { AgentMode } from "../types";
+import type { AgentMode, RemoteWorkspaceTarget } from "../types";
 import "./TitleBar.css";
 import "./UserPopover.css";
 
@@ -57,6 +59,9 @@ export interface TitleBarProps {
   onResetZoom: () => void;
   onOpenSettings: () => void;
   desktopApp?: boolean;
+  remoteWorkspace?: RemoteWorkspaceTarget | null;
+  onOpenRemoteSsh?: () => void;
+  onReturnToLocalWorkspace?: () => void;
   onOpenMobilePairing?: () => void;
   onPickDesktopWorkspace?: () => void;
   onLogout?: () => void;
@@ -92,11 +97,15 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onResetZoom,
   onOpenSettings,
   desktopApp,
+  remoteWorkspace,
+  onOpenRemoteSsh,
+  onReturnToLocalWorkspace,
   onOpenMobilePairing,
   onPickDesktopWorkspace,
   onLogout,
 }) => {
   const { t } = useI18n();
+  const displayWorkspaceSubtitle = remoteWorkspace ? remoteWorkspace.label : workspaceDir;
 
   return (
     <div className="titlebar">
@@ -109,10 +118,37 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <BrandMark
             size={26}
             title={productName}
-            subtitle={workspaceDir}
+            subtitle={displayWorkspaceSubtitle}
             className="titlebar-brand"
           />
         </div>
+        {remoteWorkspace && onOpenRemoteSsh && (
+          <div className="titlebar-remote-pill">
+            <button
+              type="button"
+              className="titlebar-remote-pill-main"
+              onClick={onOpenRemoteSsh}
+              title={`已连接远程 SSH：${remoteWorkspace.label}`}
+            >
+              <span className="titlebar-remote-dot" />
+              <Server size={13} />
+              <span className="titlebar-remote-label">
+                {remoteWorkspace.accelerated ? "SSH+Rust" : "SSH"} · {remoteWorkspace.username}@{remoteWorkspace.host}
+              </span>
+            </button>
+            {onReturnToLocalWorkspace && (
+              <button
+                type="button"
+                className="titlebar-remote-pill-exit"
+                onClick={onReturnToLocalWorkspace}
+                title="断开并返回本地工作区"
+                aria-label="返回本地工作区"
+              >
+                <Unplug size={12} />
+              </button>
+            )}
+          </div>
+        )}
         {workbenchTaskTitle && (
           <div
             className="workbench-task-pill"
@@ -136,6 +172,17 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
       {/* 右侧：命令面板（极简化图标，悬停快捷键） + 视口切换 + 用户菜单 */}
       <div className="titlebar-right">
+        {onOpenRemoteSsh && (
+          <button
+            type="button"
+            className={`titlebar-btn${remoteWorkspace ? " active" : ""}`}
+            onClick={onOpenRemoteSsh}
+            title={remoteWorkspace ? `远程 SSH：${remoteWorkspace.label}` : "连接远程 SSH 服务器"}
+            aria-label="连接远程 SSH 服务器"
+          >
+            <Server size={16} />
+          </button>
+        )}
         <button
           type="button"
           className="titlebar-btn"
@@ -267,6 +314,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               </button>
             )}
             <div className="user-popover-divider" />
+            {onOpenRemoteSsh && (
+              <button type="button" onClick={onOpenRemoteSsh}>
+                <Server size={15} />
+                <span>{remoteWorkspace ? "管理远程 SSH…" : "连接远程 SSH…"}</span>
+              </button>
+            )}
             {desktopApp ? (
               onPickDesktopWorkspace && (
                 <button type="button" onClick={() => void onPickDesktopWorkspace()}>

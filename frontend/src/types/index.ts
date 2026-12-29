@@ -1,3 +1,15 @@
+export interface RemoteWorkspaceTarget {
+  kind: "ssh";
+  profileId: string;
+  connectionId: string;
+  host: string;
+  port: number;
+  username: string;
+  remotePath: string;
+  label: string;
+  accelerated: boolean;
+}
+
 export interface FileNode {
   name: string;
   path: string;

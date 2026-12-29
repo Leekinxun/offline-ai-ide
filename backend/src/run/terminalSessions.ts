@@ -9,7 +9,7 @@ export interface TerminalProcess {
   onData(listener: (data: string) => void): void;
   onExit(listener: (code: number | null, signal?: number | string) => void): void;
 }
-export interface TerminalIdentity { namespace: string; windowToken: string; username: string; workspace: string; }
+export interface TerminalIdentity { namespace: string; windowToken: string; username: string; workspace: string; remoteKey?: string; }
 export interface TerminalSocket { readyState: number; bufferedAmount?: number; send(data: string): void; close(code?: number, reason?: string): void; }
 export interface TerminalAttach { sessionId?: string; ticket?: string; cursor?: number; clientKey: string; documentId: string; raw?: boolean; }
 interface Output { seq: number; data: string; bytes: number; truncated?: boolean; }
@@ -29,7 +29,7 @@ export class TerminalSessions {
   private readonly creationKeys = new Map<string, string>();
   private readonly sweepTimer?: ReturnType<typeof setInterval>;
   constructor(private readonly options: {
-    launch: (workspace: string) => TerminalProcess;
+    launch: (workspace: string, identity?: TerminalIdentity) => TerminalProcess;
     resolveWindow: (token: string) => TerminalIdentity | null;
     graceMs?: number; maxBufferBytes?: number; sweepMs?: number;
   }) {
@@ -46,7 +46,8 @@ export class TerminalSessions {
   }
   private matches(record: Record, identity: TerminalIdentity): boolean {
     return record.identity.namespace === identity.namespace && record.identity.username === identity.username
-      && record.identity.workspace === identity.workspace;
+      && record.identity.workspace === identity.workspace
+      && (record.identity.remoteKey || "") === (identity.remoteKey || "");
   }
   attach(windowToken: string, socket: TerminalSocket, request: TerminalAttach): { sessionId: string; lease: string } {
     const identity = this.identity(windowToken);
@@ -79,7 +80,7 @@ export class TerminalSessions {
       }
       if (!record) {
         if (this.records.size >= 64 || [...this.records.values()].filter((item) => item.identity.username === identity.username).length >= 8) throw new TerminalSessionError("terminal_limit");
-        const process = this.options.launch(identity.workspace);
+        const process = this.options.launch(identity.workspace, identity);
         record = { id: crypto.randomUUID(), identity, key, ticket: crypto.randomBytes(32).toString("base64url"),
           documentId: request.documentId, resumeWindow: windowToken, process, output: [], bytes: 0, seq: 0 };
         this.records.set(record.id, record); this.creationKeys.set(key, record.id);

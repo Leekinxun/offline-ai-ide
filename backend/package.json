@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "test": "node --import tsx --test src/config*.test.ts src/agent/*.test.ts src/auth/*.test.ts src/chat/*.test.ts src/collaboration/*.test.ts src/core/*.test.ts src/debug/*.test.ts src/diagnostics/*.test.ts src/files/*.test.ts src/indexing/*.test.ts src/mobile/*.test.ts src/persistence/*.test.ts src/plugins/*.test.ts src/run/*.test.ts src/security/*.test.ts src/team/*.test.ts",
+    "test": "node --import tsx --test src/config*.test.ts src/agent/*.test.ts src/auth/*.test.ts src/chat/*.test.ts src/collaboration/*.test.ts src/core/*.test.ts src/debug/*.test.ts src/diagnostics/*.test.ts src/files/*.test.ts src/indexing/*.test.ts src/mobile/*.test.ts src/persistence/*.test.ts src/plugins/*.test.ts src/remote/*.test.ts src/run/*.test.ts src/security/*.test.ts src/team/*.test.ts",
     "benchmark": "tsx src/agent/benchmark.ts",
     "eval:retrieval": "tsx src/indexing/retrievalEvaluation.ts --assert",
     "benchmark:retrieval": "tsx src/indexing/retrievalBenchmark.ts --profile smoke --assert",
@@ -19,6 +19,7 @@
     "express": "^4.22.2",
     "multer": "^2.2.0",
     "node-pty": "^1.0.0",
+    "ssh2": "^1.16.0",
     "typescript": "~5.6.2",
     "undici": "^5.29.0",
     "ws": "^8.21.1"
@@ -28,6 +29,7 @@
     "@types/express": "^4.17.21",
     "@types/multer": "^2.2.0",
     "@types/node": "^22.0.0",
+    "@types/ssh2": "^1.15.6",
     "@types/ws": "^8.5.13",
     "tsx": "^4.19.0"
   }
